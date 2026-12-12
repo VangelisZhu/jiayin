@@ -182,6 +182,8 @@ class ArtistOwnershipAndroidTest {
                 click("保存个人整理")
                 await { OwnershipRepository(vm.repo).personal().size == 1 }
                 assertEquals(main, OwnershipRepository(vm.repo).effective()["two"])
+                // Saving the overrides completes before the background index rebuild.
+                await { vm.state.value.index.artists.singleOrNull { it.id == main.key }?.tracks?.size == 2 }
                 assertEquals(2, vm.state.value.index.artists.single { it.id == main.key }.tracks.size)
                 assertEquals(combo, vm.repo.library().tracks.first { it.id == "two" }.performers().single())
                 val dir = java.io.File(context.getExternalFilesDir(null), "ui-fixture").apply { mkdirs() }
