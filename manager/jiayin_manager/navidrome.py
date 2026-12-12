@@ -72,12 +72,18 @@ class Navidrome:
                 raise ValueError("曲库规模超出首版上限")
 
     def capture(self):
+        with self.library.operation:
+            return self._capture()
+
+    def _capture(self):
         songs = self.catalog()
         physical = self.physical_paths(songs)
         by_path = {}
         for song in songs:
             path = song.get("path", "").replace("\\", "/").lstrip("/")
             by_path.setdefault(path, []).append(song)
+        by_id = {s["id"]: s for s in songs}
+        updates = []
         mapped = 0
         for row in self.store.all("track"):
             if row.get("missing"):
@@ -86,16 +92,24 @@ class Navidrome:
             if physical is not None:
                 candidates = [s for s in candidates if s.get("size") == row["size"]]
             if not candidates and row.get("server_id"):
-                candidates = [s for s in songs if s["id"] == row["server_id"]]
+                candidates = [by_id[row["server_id"]]] if row["server_id"] in by_id else []
             # Paths may be virtual. Do not infer identity from title/artist alone.
             if len(candidates) != 1 or abs(candidates[0].get("duration", 0) - row["duration"]) > 3:
                 continue
             song = candidates[0]
+            before = row.copy()
+            if row.get("server_id") and row["server_id"] != song["id"]:
+                # A new server identity needs explicit reconciliation, never inherit overlays.
+                continue
             row["server_id"] = song["id"]
             row.setdefault("baseline_server_id", song["id"])
-            self.store.put("track", row["id"], row)
-            self.store.put("server-before", row["id"], song)
+            row["album_id"] = song.get("albumId", "")
+            row["artist_refs"] = [a["id"] for a in song.get("artists", []) if a.get("id")]
+            if before != row:
+                updates.append(("track", row["id"], row))
+            updates.append(("server-before", row["id"], song))
             mapped += 1
+        self.store.put_many(updates)
         self.store.put("server-snapshot", "latest", {"at": stamp(), "songs": songs})
         playlists = {}
         for p in self.request("getPlaylists").get("playlists", {}).get("playlist", []):
@@ -155,7 +169,12 @@ class Navidrome:
             raise ValueError("服务器曲目不存在或时长不符")
         if any(r.get("server_id") == server_id and r["id"] != file_id and not r.get("missing") for r in self.store.all("track")):
             raise ValueError("此服务器曲目已绑定其他文件")
+        if row.get("server_id") and row["server_id"] != server_id:
+            if row.get("relationships") or row.get("published_revision"):
+                raise ValueError("旧身份已有发布记录，请先核对原绑定，不能直接迁移到其他歌曲")
         row["server_id"] = server_id
+        row["album_id"] = song.get("albumId", "")
+        row["artist_refs"] = [a["id"] for a in song.get("artists", []) if a.get("id")]
         if not any(c["file_id"] == file_id and c.get("effects") for c in self.store.all("change")):
             row["baseline_server_id"] = server_id
         self.store.put("track", row["id"], row)
@@ -221,6 +240,9 @@ class Navidrome:
                 # current choices, rather than block publishing corrected tags.
                 if not metadata_job:
                     ok = not user_state_changed
+            if ok:
+                row["album_id"] = song.get("albumId", "")
+                row["artist_refs"] = [a["id"] for a in song.get("artists", []) if a.get("id")]
             row["scan_verified"] = bool(ok and metadata_ok)
             self.store.put("track", row["id"], row)
             detail = ("歌词任务：原服务器 ID 与标签保持一致" if lyric_only else "身份与字段已核对") if ok else "ID 或标签未对应，保留待核对；不会按同名自动迁移"
@@ -232,7 +254,7 @@ class Navidrome:
                 if job_id and (row.get("published_hash") != row["hash"] or row.get("published_job") != job_id):
                     revision = self.store.get("revision", "counter", 0) + 1
                     self.store.put("revision", "counter", revision)
-                    row.update(published_revision=revision, published_hash=row["hash"], published_job=job_id,
+                    row.update(published_server_id=row["server_id"], published_revision=revision, published_hash=row["hash"], published_job=job_id,
                                published_cover=song.get("coverArt", ""), published_metadata=m if metadata_ok else {},
                                published_refs={k: song.get(k) for k in ("albumId", "artistId", "artists", "albumArtists") if song.get(k) is not None})
                     self.store.put("track", row["id"], row)

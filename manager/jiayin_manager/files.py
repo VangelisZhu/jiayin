@@ -263,7 +263,7 @@ def broken(text: str):
 
 def decode_candidates(raw: bytes):
     candidates = []
-    for encoding in ("utf-8-sig", "utf-16", "gb18030", "cp932", "euc-kr"):
+    for encoding in ("utf-8-sig", "utf-16", "gb18030", "big5", "cp932", "euc-kr"):
         try:
             value = raw.decode(encoding, "strict")
             if not broken(value) and value not in [c["text"] for c in candidates]:

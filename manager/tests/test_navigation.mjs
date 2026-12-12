@@ -27,7 +27,7 @@ async function browser(){
  const calls=[],routes=new Map(),timers=new Map(),intervals=[];
  let timer=0;
  const document={hidden:false,createElement:tag=>new Element(tag),createTextNode:text=>String(text),querySelector:s=>({'#app':app,'#drawer':drawer,'#notice':notice})[s]||null};
- const defaults={summary:{tracks:0,albums:0,artists:0,issues:{},drafts:0},members:[],corrections:[],'ownership/requests':[],'sources-config':{enabled:['qq','netease']},tasks:[],jobs:[],changes:[],suggestions:[],tracks:{items:[],ids:[],total:0},groups:{items:[],total:0},'ai/config':{usage:{},estimated_cost:null},navidrome:{config:{}}};
+ const defaults={studio:{counts:{albums:1},total:1,tracks:3,items:[{id:'fixture',name:'Demo album',count:3}]},summary:{tracks:0,albums:0,artists:0,issues:{},drafts:0},members:[],corrections:[],'ownership/requests':[],'sources-config':{enabled:['qq','netease']},tasks:[],jobs:[],changes:[],suggestions:[],tracks:{items:[],ids:[],total:0},groups:{items:[],total:0},'ai/config':{usage:{},estimated_cost:null},navidrome:{config:{}}};
  const fetch=async(url,options)=>{
   const path=url.replace('/api/','').split('?')[0];
   const call={path,method:options.method,signal:options.signal,body:options.body?JSON.parse(options.body):null};calls.push(call);
@@ -47,16 +47,17 @@ async function browser(){
   setTimeout:(f,ms)=>{timers.set(++timer,{f,ms});return timer;},clearTimeout:id=>timers.delete(id),setInterval:f=>{intervals.push(f);}});
  const files=new URL('../jiayin_manager/static/',import.meta.url);
  const source=await readFile(new URL('app.js',files),'utf8');
+ const studio=new vm.SourceTextModule(await readFile(new URL('studio.js',files),'utf8'),{context});
  const corrections=new vm.SourceTextModule(await readFile(new URL('corrections-ui.js',files),'utf8'),{context});
  const ownership=new vm.SourceTextModule(await readFile(new URL('ownership-ui.js',files),'utf8'),{context});
  const module=new vm.SourceTextModule(source+'\nglobalThis.hooks={state,render,api,button};',{context});
- await module.link(spec=>spec.includes('ownership-ui')?ownership:corrections);await module.evaluate();await flush();
+ await module.link(spec=>spec.includes('studio.js')?studio:spec.includes('ownership-ui')?ownership:corrections);await module.evaluate();await flush();
  return {h:context.hooks,app,drawer,document,notice,calls,routes,timers,intervals};
 }
 
 test('all management pages load without calling full-library statistics',async()=>{
  const b=await browser();
- for(const page of ['members','sources','corrections','library','artists','directory','advice','settings','jobs']){
+ for(const page of ['studio','members','sources','corrections','library','artists','directory','advice','settings','jobs']){
   const before=b.calls.length;
   b.h.state.page=page;await b.h.render();
   assert.equal(b.calls.slice(before).some(x=>x.path==='summary'),false,page);

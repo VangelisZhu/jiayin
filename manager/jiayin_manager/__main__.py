@@ -79,13 +79,15 @@ def main():
     else:
         if args.data.exists() and any(args.data.iterdir()):
             raise ValueError("恢复目标必须为空目录；先停止服务并保留原数据目录")
-        kinds = {"track", "change", "job", "identity", "server-before", "verification"}
+        kinds = {"track", "change", "job", "identity", "server-before", "verification", "ignored", "relation-event"}
         with zipfile.ZipFile(args.backup) as archive:
             for info in archive.infolist():
                 if info.filename not in {k + ".json" for k in kinds} | {"correction.json"} and not re.fullmatch(r"backups/[0-9a-f]{32}/[0-9]+|artwork/[0-9a-f]{64}\.jpg", info.filename):
                     raise ValueError("备份中包含不允许的路径")
             store = Store(args.data)
             for kind in kinds:
+                if kind in {"ignored", "relation-event"} and kind + ".json" not in archive.namelist():
+                    continue
                 values = json.loads(archive.read(kind + ".json"))
                 for value in values:
                     key = value.get("id") or value.get("file_id") or "latest"

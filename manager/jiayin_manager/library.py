@@ -13,6 +13,7 @@ from mutagen import MutagenError
 from .files import EXTENSIONS, audio_hash, broken, read_metadata, safe_path, sha, target_path, write_metadata, write_artwork
 from .models import checked_values
 from .store import stamp
+from .catalog import file_stamp, inspect_file, release_key
 
 
 def uid():
@@ -43,22 +44,31 @@ class LibraryManager:
             raise ValueError("曲目不存在或文件已丢失，请重新体检")
         return row
 
-    def scan(self, progress=None):
+    def scan(self, progress=None, full=False):
         with self.operation:
             prior = {r["path"]: r for r in self.store.all("track")}
             seen, errors = set(), []
             for folder, dirs, files in os.walk(self.root, followlinks=False):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink()]
                 for name in files:
-                    if name.startswith(".") or Path(name).suffix.lower() not in EXTENSIONS:
+                    if name.startswith(".") or Path(name).suffix.lower() not in EXTENSIONS | {".ape"}:
                         continue
                     relative = (Path(folder) / name).relative_to(self.root).as_posix()
                     try:
                         path = safe_path(self.root, relative)
-                        metadata, duration = read_metadata(path)
                         old = prior.get(relative, {})
+                        signature = file_stamp(path)
+                        if not full and not old.get("missing") and old.get("stamp") == signature:
+                            seen.add(relative)
+                            if progress and (len(seen) + len(errors)) % 10 == 0:
+                                progress(len(seen), len(errors))
+                            continue
+                        metadata, duration = read_metadata(path)
+                        inspection = inspect_file(path)
                         file_hash = sha(path)
-                        row = {**old, "id": old.get("id", uid()), "path": relative, "metadata": metadata,
+                        if signature != file_stamp(path):
+                            raise ValueError("扫描期间文件变化")
+                        row = {**old, "stamp": signature, "inspection": inspection, "id": old.get("id", uid()), "path": relative, "metadata": metadata,
                                "duration": duration, "hash": file_hash, "size": path.stat().st_size,
                                "scan_verified": old.get("scan_verified", False) and old.get("hash") == file_hash,
                                "missing": False, "scanned_at": stamp(), "locks": old.get("locks", [])}
@@ -99,6 +109,9 @@ class LibraryManager:
                 continue
             m = row["metadata"]
             kinds = []
+            for field in ("date", "track"):
+                if not m[field]:
+                    kinds.append(("missing_" + field, "缺少发行日期" if field == "date" else "缺少曲序"))
             if any(broken(str(v)) for v in m.values()):
                 kinds.append(("encoding", "标签包含替换符或非法控制字符"))
             for field, label in [("title", "歌名"), ("artists", "歌曲歌手"), ("album", "专辑"), ("album_artists", "专辑歌手"), ("genres", "曲风"), ("region", "整理地区"), ("language", "语种")]:
@@ -133,6 +146,8 @@ class LibraryManager:
         return findings
 
     def draft(self, ids, values, lock=True, source="manual", evidence=None):
+        if any(self.track(i)["path"].lower().endswith(".ape") for i in ids):
+            raise ValueError("APE 当前仅供查看")
         values = dict(values)
         if "artists" in values:
             values.setdefault("artist_credit", " / ".join(values["artists"]))
@@ -166,6 +181,8 @@ class LibraryManager:
         changes, destinations = [], set()
         for file_id in dict.fromkeys(ids):
             row = self.track(file_id)
+            if row["path"].lower().endswith(".ape"):
+                raise ValueError("APE 当前仅供查看")
             if not row.get("scan_verified"):
                 raise ValueError("请先完成此曲目的服务器扫描与身份核对，再生成目录迁移")
             destination = target_path(row)
@@ -184,6 +201,8 @@ class LibraryManager:
 
     def artwork_draft(self, file_id, asset):
         row = self.track(file_id)
+        if row["path"].lower().endswith(".ape"):
+            raise ValueError("APE 当前仅供查看")
         change = {"id": uid(), "file_id": file_id, "kind": "artwork", "path": row["path"],
                   "before_hash": row["hash"], "before": {"cover": "当前内嵌封面"}, "values": {},
                   "artwork": asset, "lock": False, "source": "manual", "evidence": [], "status": "draft", "at": stamp()}
@@ -194,6 +213,8 @@ class LibraryManager:
         if not isinstance(text, str) or not text.strip() or len(text.encode()) > 1024 * 1024 or broken(text):
             raise ValueError("歌词为空、过长或仍含损坏字符")
         row = self.track(file_id)
+        if row["path"].lower().endswith(".ape"):
+            raise ValueError("APE 当前仅供查看")
         audio = safe_path(self.root, row["path"])
         path = audio.with_suffix(".zh.lrc" if translation else ".lrc")
         safe_path(self.root, path.relative_to(self.root).as_posix(), False)
@@ -293,8 +314,19 @@ class LibraryManager:
         return {"path": relative, "destination": move_to, "before": before, "after": None,
                 "backup": backup.relative_to(self.store.path).as_posix(), "done": False}
 
+    def refresh_inspection(self, row):
+        path = safe_path(self.root, row["path"])
+        try:
+            row["inspection"] = inspect_file(path)
+            row["stamp"] = file_stamp(path)
+        except (OSError, ValueError, MutagenError, EOFError):
+            row.pop("stamp", None)
+            row.pop("inspection", None)
+
     def _apply(self, change):
         row = self.track(change["file_id"])
+        if row["path"].lower().endswith(".ape"):
+            raise ValueError("APE 当前仅供查看")
         if change.get("effects"):
             self._recover(change)
             return
@@ -452,6 +484,7 @@ class LibraryManager:
             row["scan_verified"] = False
         if change.get("lock"):
             row["locks"] = sorted(set(row["locks"]) | set(change["values"]))
+        self.refresh_inspection(row)
         self.store.put("track", row["id"], row)
         change["status"] = "applied"
         change["applied_at"] = stamp()
@@ -512,6 +545,7 @@ class LibraryManager:
             row["hash"] = sha(path)
         row["locks"] = change.get("old_locks", row["locks"])
         row["scan_verified"] = False
+        self.refresh_inspection(row)
         self.store.put("track", row["id"], row)
         change["status"] = "undone"
         self.store.put("change", change["id"], change)
@@ -519,6 +553,6 @@ class LibraryManager:
     def summary(self, refresh=False):
         rows = [r for r in self.store.all("track") if not r.get("missing")]
         findings = self.findings(refresh=refresh)
-        return {"tracks": len(rows), "albums": len({r["metadata"]["release_id"] or (r["metadata"]["album"], tuple(r["metadata"]["album_artists"]), r["metadata"]["date"], r["metadata"]["album_version"]) for r in rows}),
+        return {"tracks": len(rows), "albums": len({release_key(r) for r in rows}),
                 "artists": len({a for r in rows for a in r["metadata"]["artists"]}), "issues": dict(Counter(f["kind"] for f in findings)),
                 "scan": self.store.get("scan", "latest"), "drafts": sum(c["status"] == "draft" for c in self.store.all("change"))}

@@ -35,6 +35,29 @@ import com.eddyizm.tempus.jiayin.core.*
             InformationRow("专辑", song.album, album?.let { { open(it) } })
             InformationRow("曲风", song.genreNames().joinToString(" / "))
             InformationRow("发行年份", if (song.releaseDate > 0) (song.releaseDate / 10000).toString() else "")
+            if (!song.aliases.isNullOrEmpty()) InformationRow("检索别名", song.aliases.joinToString(" / "))
+            InformationRow("专辑歌手", song.albumArtists.orEmpty().joinToString(" / ") { it.name })
+            InformationRow("发行版本", song.albumVersion.orEmpty())
+            if (song.releaseDate % 10000 > 0) InformationRow("版本发行日期", CatalogDate.label(song.releaseDate))
+            if (song.originalDate > 0) InformationRow("首次发行", CatalogDate.label(song.originalDate))
+            InformationRow("语种", song.languageLabel())
+            InformationRow("整理地区", ui.index.regions[song.id].orEmpty())
+            InformationRow("音质", song.qualityLabel())
+            (song.credits.orEmpty() + song.sharedCredits.orEmpty()).distinct().forEach { InformationRow("参与人员", it) }
+            val versions = androidx.compose.runtime.remember(song, ui.library.tracks) {
+                if ((song.sharedRecording ?: song.recordingId).isNullOrBlank()) emptyList() else recordingGroups(ui.library.tracks.filter {
+                    (it.sharedRecording ?: it.recordingId) == (song.sharedRecording ?: song.recordingId)
+                }).firstOrNull { g -> g.any { it.id == song.id } }.orEmpty()
+            }
+            if (versions.size > 1) InformationRow("同录音收录", "${versions.size} 个版本") {
+                open(MusicList("versions:${song.id}", "不同专辑收录", versions.map { it.id }, song.cover))
+            }
+            song.workId?.let { work ->
+                val related = ui.library.tracks.filter { it.workId == work }
+                if (related.size > 1) InformationRow("同一作品", "查看不同录音与收录") {
+                    open(MusicList("work:$work", song.title, related.map { it.id }, song.cover))
+                }
+            }
             InformationRow("时长", if (song.duration > 0) timeLabel(song.duration * 1000L) else "")
             InformationRow("曲目 / 碟号", listOf(song.number, song.disc).joinToString(" / ") { if (it > 0) it.toString() else "未提供" })
             InformationRow("音乐来源", info.source)

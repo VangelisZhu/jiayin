@@ -14,6 +14,10 @@ import java.security.MessageDigest
     val genres: List<String>? = null, val recordingId: String? = null, val releaseId: String? = null,
     val albumVersion: String? = null, val language: String? = null, val sharedRegion: String? = null,
     val compilation: Boolean = false,
+    val originalDate: Long = 0, val format: String? = null, val sampleRate: Int = 0,
+    val bitDepth: Int = 0, val bitRate: Int = 0, val aliases: List<String>? = null,
+    val credits: List<String>? = null, val workId: String? = null,
+    val sharedRecording: String? = null, val sharedCredits: List<String>? = null,
 )
 @Keep data class ArtistRef(val id: String = "", val name: String = "") {
     val key: String get() = id.ifBlank { "name:${name.trim().lowercase(java.util.Locale.ROOT)}" }
@@ -25,11 +29,13 @@ fun Track.genreNames() = genres.orEmpty().filter { it.isNotBlank() }.ifEmpty { l
 fun Track.albumCredits() = albumArtists.orEmpty().filter { it.name.isNotBlank() }.ifEmpty {
     if (compilation) listOf(ArtistRef(name = "Various Artists")) else listOf(performers().first())
 }
-fun albumKey(t: Track): String = t.albumId.ifBlank { t.releaseId?.takeIf { it.isNotBlank() } ?: "fallback:" + digest(
+fun albumKey(t: Track): String = t.releaseId?.takeIf { it.isNotBlank() }?.let { "release:$it" }
+    ?: t.albumId.ifBlank { if (t.album.isBlank()) return "file:" + t.id
+    "fallback:" + digest(
     listOf(t.albumCredits().map { it.key }.sorted().joinToString("\n"), t.album, t.releaseDate.toString(), t.albumVersion.orEmpty()).joinToString("\u0000")) }
 /** Only an explicit recording ID and compatible performance labels may fold alternate releases. */
 fun recordingGroups(tracks: List<Track>): List<List<Track>> = tracks.groupBy {
-    it.recordingId?.takeIf(String::isNotBlank)?.let { id -> "$id:${Regex("live|instrumental|remix|acoustic|伴奏|现场|演唱会|ライブ", RegexOption.IGNORE_CASE).findAll(it.title).map { m -> m.value.lowercase() }.toList().sorted()}" } ?: "file:${it.id}"
+    (it.sharedRecording ?: it.recordingId)?.takeIf(String::isNotBlank)?.let { id -> "$id:${Regex("live|instrumental|remix|acoustic|cover|karaoke|伴奏|现场|演唱会|翻唱|ライブ", RegexOption.IGNORE_CASE).findAll(it.title).map { m -> m.value.lowercase() }.toList().sorted()}" } ?: "file:${it.id}"
 }.values.flatMap { candidates ->
     val groups = mutableListOf<MutableList<Track>>()
     candidates.sortedBy { it.duration }.forEach { track ->

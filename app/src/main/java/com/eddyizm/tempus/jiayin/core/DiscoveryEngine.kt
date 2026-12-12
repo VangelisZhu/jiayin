@@ -12,7 +12,7 @@ object DiscoveryEngine {
     fun extend(library: Library, records: Map<String, Listening>, state: DiscoveryState,
                tail: List<String>, upcoming: Set<String>, seed: Long, limit: Int = 20, ownership: Map<String, ArtistRef> = emptyMap()): Batch {
         val owned = library.playlists.flatMap { it.tracks }.toSet()
-        val eligible = library.tracks.distinctBy { it.id }.filter { !it.starred && it.id !in owned && records[it.id]?.disliked != true }
+        val eligible = library.tracks.representatives(owned + library.tracks.filter { it.starred || records[it.id]?.disliked == true }.map { it.id })
         val eligibleIds = eligible.map { it.id }.toSet()
         val round = state.roundIds.filter { it in eligibleIds }.toMutableSet()
         val recent = state.recent.takeLast(150).toMutableList()
@@ -20,7 +20,9 @@ object DiscoveryEngine {
         val artists = loved.flatMap { it.recommendationArtistKeys(ownership) }.toSet()
         val genres = loved.flatMap { it.genreNames() }.map { it.lowercase(java.util.Locale.ROOT) }.toSet()
         val random = Random(seed)
-        val ranked = eligible.filter { it.id !in upcoming }.map { t ->
+        val pendingCopies = if (upcoming.isEmpty()) emptySet() else recordingGroups(library.tracks)
+            .filter { group -> group.any { it.id in upcoming } }.flatten().map { it.id }.toSet()
+        val ranked = eligible.filter { it.id !in pendingCopies }.map { t ->
             val weight = (1.0 + (if (t.recommendationArtistKeys(ownership).any { it in artists }) 3 else 0) +
                 (if (t.genreNames().any { it.lowercase(java.util.Locale.ROOT) in genres }) 2 else 0)) /
                 (1 + (records[t.id]?.skips ?: 0).coerceAtMost(5)).toDouble()
@@ -59,7 +61,7 @@ object DiscoveryEngine {
         val loved = library.tracks.filter { it.starred || (records[it.id]?.completions ?: 0) >= 2 }
         val artists = loved.flatMap { it.recommendationArtistKeys(ownership) }.toSet()
         val genres = loved.flatMap { it.genreNames() }.map { it.lowercase(java.util.Locale.ROOT) }.toSet()
-        val candidates = library.tracks.distinctBy { it.id }.filter { !it.starred && it.id !in owned && records[it.id]?.disliked != true }
+        val candidates = library.tracks.representatives(owned + library.tracks.filter { it.starred || records[it.id]?.disliked == true }.map { it.id })
         // Shuffle before sorting for ties; exponential weighted sampling varies every invocation.
         val recentIds = recent.toSet()
         val scored = candidates.shuffled(random).map { t ->

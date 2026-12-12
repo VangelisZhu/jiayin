@@ -50,7 +50,11 @@ class JiayinRepository(val context: Context, private val fixedSession: AccountSe
     fun put(kind: String, id: String, value: Any) = storage.put(kind, id, value)
     fun <T> list(kind: String, type: Class<T>): List<T> = storage.list(kind, type)
     fun transaction(block: () -> Unit) = database.runInTransaction(block)
-    fun library(): Library = get("library", "snapshot", Library::class.java) ?: Library()
+    fun library(): Library {
+        val value = get("library", "snapshot", Library::class.java) ?: return Library()
+        if (value.tracks.none { it.releaseDate !in 0..99991231L }) return value
+        return value.copy(tracks = value.tracks.map { it.copy(releaseDate = CatalogDate.migrate(it.releaseDate)) })
+    }
     fun listening() = list("listening", Listening::class.java).associateBy { it.id }
     fun saveLibrary(value: Library) { put("library", "snapshot", value); put("sync-meta", "last", value.syncedAt) }
     fun syncPolicy() = LibrarySyncPolicy(settings.getInt("$account.sync-days", 30),
@@ -412,16 +416,25 @@ class JiayinRepository(val context: Context, private val fixedSession: AccountSe
             artists = o.objects("artists").map { ArtistRef(it.str("id"), it.str("name")) }.takeIf { it.isNotEmpty() },
             albumArtists = o.objects("albumArtists").map { ArtistRef(it.str("id"), it.str("name")) }.takeIf { it.isNotEmpty() },
             genres = o.objects("genres").map { it.str("name") }.takeIf { it.isNotEmpty() }, recordingId = o.str("musicBrainzId").takeIf { it.isNotBlank() },
-            albumVersion = o.str("albumVersion").takeIf { it.isNotBlank() }, language = o.str("language").takeIf { it.isNotBlank() }, compilation = o.get("isCompilation")?.asBoolean ?: false)
+            albumVersion = o.str("albumVersion").takeIf { it.isNotBlank() }, language = o.str("language").takeIf { it.isNotBlank() }, compilation = o.get("isCompilation")?.asBoolean ?: false,
+            originalDate = structuredDate(o, "originalReleaseDate"),
+            releaseId = o.str("musicBrainzAlbumId").ifBlank { null },
+            format = o.str("suffix").ifBlank { null }, bitRate = o.num("bitRate"), sampleRate = o.num("samplingRate"),
+            bitDepth = o.num("bitDepth"), credits = o.objects("contributors").mapNotNull { c ->
+                c.get("artist")?.takeIf { it.isJsonObject }?.asJsonObject?.str("name")?.takeIf { it.isNotBlank() }?.let { c.str("role") + " · " + it }
+            }.distinct().takeIf { it.isNotEmpty() })
         fun isStarred(o: JsonObject): Boolean {
             val value = o.get("starred")?.takeIf { it.isJsonPrimitive }?.asJsonPrimitive ?: return false
             return if (value.isBoolean) value.asBoolean else value.asString.isNotBlank()
         }
-        fun parseReleaseDate(o: JsonObject): Long {
-            val date = o.get("originalReleaseDate")?.takeIf { it.isJsonObject }?.asJsonObject ?: o.get("releaseDate")?.takeIf { it.isJsonObject }?.asJsonObject
-            val year = date?.num("year")?.takeIf { it > 0 } ?: o.num("year")
-            return if (year > 0) year * 10000L + (date?.num("month") ?: 0) * 100 + (date?.num("day") ?: 0) else 0
+        private fun structuredDate(o: JsonObject, key: String): Long {
+            val d = o.get(key)?.takeIf { it.isJsonObject }?.asJsonObject ?: return 0
+            val date = listOf("year", "month", "day").map { d.num(it) }.takeWhile { it > 0 }
+            return CatalogDate.parse(date.joinToString("-") { it.toString().padStart(2, '0') })
         }
+        fun parseReleaseDate(o: JsonObject): Long = structuredDate(o, "releaseDate").takeIf { it > 0 }
+            ?: CatalogDate.parse(o.num("year").toString()).takeIf { it > 0 } ?: structuredDate(o, "originalReleaseDate")
+
     }
 }
 fun JsonObject.str(name: String): String = get(name)?.takeUnless { it.isJsonNull }?.asString.orEmpty()

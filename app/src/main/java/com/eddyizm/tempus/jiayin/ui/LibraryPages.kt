@@ -204,6 +204,12 @@ import sh.calvin.reorderable.*
         } else LazyColumn {
             item {
                 Column(Modifier.padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (list.id.startsWith("album:") && tracks.isNotEmpty()) {
+                        val first = tracks.first()
+                        Text(listOf(first.albumCredits().joinToString(" / ") { it.name }, first.albumVersion.orEmpty(),
+                            CatalogDate.label(first.releaseDate)).filter { it.isNotBlank() }.joinToString(" · "))
+                        Text(tracks.flatMap { it.genreNames() }.distinct().joinToString(" / "), style = MaterialTheme.typography.bodySmall)
+                    }
                     PlaylistCover(list, ui.library.tracks, Modifier.size(172.dp)); Text(list.name, Modifier.padding(top = 20.dp), fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
                     Text("${list.tracks.size} 首${if (list.pending) " · 本地已保存，等待同步" else ""}", Modifier.padding(top = 10.dp, bottom = 22.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     list.syncError?.let { problem ->
@@ -220,6 +226,9 @@ import sh.calvin.reorderable.*
             }
             itemsIndexed(entries, key = { _, entry -> "${entry.second.id}#${list.tracks.take(entry.first).count { it == entry.second.id }}" }) { i, entry ->
                 val (rawIndex, t) = entry
+                if (list.id.startsWith("album:") && t.disc > 0 && tracks.getOrNull(i - 1)?.disc != t.disc) {
+                    Text("DISC ${t.disc}", Modifier.padding(horizontal = 24.dp, vertical = 8.dp), fontWeight = FontWeight.SemiBold)
+                }
                 var actions by remember { mutableStateOf(false) }
                 val confirm = { removalError = null; removal = list.entryRef(rawIndex) to t }
                 Box(Modifier.animateItem()) {

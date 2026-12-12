@@ -3,9 +3,13 @@ package com.eddyizm.tempus.jiayin.core
 import kotlin.random.Random
 
 object RecommendationEngine {
-    fun recommend(tracks: List<Track>, records: Map<String, Listening>, seed: Long, limit: Int = 30, from: Track? = null, ownership: Map<String, ArtistRef> = emptyMap()): List<Recommendation> {
+    fun recommend(tracks: List<Track>, records: Map<String, Listening>, seed: Long, limit: Int = 30, from: Track? = null, ownership: Map<String, ArtistRef> = emptyMap(), owned: Set<String> = emptySet()): List<Recommendation> {
         val random = Random(seed)
-        val candidates = tracks.filter { records[it.id]?.disliked != true }
+        val blocked = tracks.filter { records[it.id]?.disliked == true || it.id == from?.id }.map { it.id }.toSet()
+        val candidates = recordingGroups(tracks).mapNotNull { group ->
+            if (group.any { it.id in blocked }) null
+            else group.firstOrNull { it.starred || it.id in owned } ?: group.first()
+        }
         val loved = tracks.filter { it.starred || (records[it.id]?.completions ?: 0) >= 2 }
         val artists = (loved.flatMap { it.recommendationArtistKeys(ownership) } + from?.recommendationArtistKeys(ownership).orEmpty()).toSet()
         val genres = (loved.flatMap { it.genreNames() } + from?.genreNames().orEmpty()).map { it.lowercase(java.util.Locale.ROOT) }.toSet()

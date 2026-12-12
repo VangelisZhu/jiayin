@@ -87,26 +87,48 @@ class ManagerCorrections(private val repo: JiayinRepository) {
             }
             val metadata = repo.list("manager-metadata", SharedCorrection::class.java).associateBy { it.id }
             val library = repo.library()
+            val before = library.tracks.associateBy { it.id }
             val tracks = library.tracks.map { t -> metadata[t.id]?.let { update ->
                 val m = JsonParser.parseString(update.metadata).asJsonObject
                 val refs = update.refs?.let { JsonParser.parseString(it).asJsonObject } ?: JsonObject()
                 fun names(key: String) = m.getAsJsonArray(key)?.map { it.asString }.orEmpty()
-                if (m.entrySet().isEmpty()) t.copy(cover = VersionedCover.encode(update.cover.ifBlank { t.cover }, update.revision))
-                else t.copy(title = m.str("title"), artist = m.str("artist_credit"), album = m.str("album"),
+                val related = t.copy(
+                    aliases = refs.getAsJsonArray("aliases")?.map { it.asString },
+                    sharedCredits = refs.getAsJsonArray("credits")?.map { it.asString },
+                    sharedRecording = refs.str("sharedRecording").ifBlank { null },
+                    workId = refs.str("workId").ifBlank { null })
+                if (m.entrySet().isEmpty()) related.copy(cover = if (update.cover.isBlank()) t.cover else VersionedCover.encode(update.cover, update.revision))
+                else related.copy(title = m.str("title"), artist = m.str("artist_credit"), album = m.str("album"),
                     albumId = refs.str("albumId").ifBlank { if (t.album == m.str("album")) t.albumId else "" },
                     artistId = refs.str("artistId").ifBlank { if (names("artists").firstOrNull() == t.performers().firstOrNull()?.name) t.artistId else "" },
                     cover = VersionedCover.encode(update.cover.ifBlank { t.cover }, update.revision),
                     artists = names("artists").map { name -> ArtistRef(refs.objects("artists").find { it.str("name") == name }?.str("id").orEmpty(), name) },
                     albumArtists = names("album_artists").map { name -> ArtistRef(refs.objects("albumArtists").find { it.str("name") == name }?.str("id").orEmpty(), name) }, genres = names("genres"), genre = names("genres").firstOrNull().orEmpty(),
                     recordingId = m.str("recording_id"), releaseId = m.str("release_id"),
-                    releaseDate = runCatching { val date = m.str("date"); if (date.isBlank()) 0L else java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.parse(date + when (date.length) { 4 -> "-01-01"; 7 -> "-01"; else -> "" })?.time ?: 0L }.getOrDefault(0L),
+                    originalDate = CatalogDate.parse(m.str("original_date")).takeIf { it > 0 } ?: t.originalDate,
+                    releaseDate = CatalogDate.parse(m.str("date")).takeIf { it != 0L } ?: CatalogDate.parse(m.str("original_date")),
+                    disc = m.str("disc").substringBefore('/').toIntOrNull() ?: 0,
+                    number = m.str("track").substringBefore('/').toIntOrNull() ?: 0,
+                    compilation = m.get("compilation")?.asBoolean ?: t.compilation,
                     sharedRegion = m.str("region"), language = m.str("language"), albumVersion = m.str("album_version"))
             } ?: t }
             check(repo.currentSession()) { "账户已切换" }
-            repo.saveLibrary(library.copy(tracks = tracks))
+            val proposed = tracks.associateBy { it.id }
+            var merged = tracks
+            if (tracks != library.tracks) repo.transaction {
+                check(repo.currentSession()) { "账户已切换" }
+                val latest = repo.library()
+                merged = latest.tracks.map { current ->
+                    val old = before[current.id]
+                    val next = proposed[current.id]
+                    if (old == null || next == null || old == next) current
+                    else next.copy(starred = current.starred, path = current.path)
+                }
+                repo.saveLibrary(latest.copy(tracks = merged))
+            }
             repo.settings.edit().putLong("${repo.account}.manager-cursor", cursor).apply()
             if (updates.isNotEmpty()) com.eddyizm.tempus.jiayin.playback.PlaybackHub.metadataRevision.value++
-            tracks
+            merged
         }
     }
 }

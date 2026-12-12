@@ -11,7 +11,7 @@ import java.io.File
 internal object EditorTouch {
     private val ins get() = InstrumentationRegistry.getInstrumentation()
     fun nodes(): List<AccessibilityNodeInfo> {
-        ins.uiAutomation.clearCache()
+        if (android.os.Build.VERSION.SDK_INT >= 34) ins.uiAutomation.clearCache()
         val result = mutableListOf<AccessibilityNodeInfo>(); val queue = ArrayDeque<AccessibilityNodeInfo>()
         ins.uiAutomation.rootInActiveWindow?.let(queue::add)
         while (queue.isNotEmpty()) { val n = queue.removeFirst(); result += n; repeat(n.childCount) { n.getChild(it)?.let(queue::add) } }

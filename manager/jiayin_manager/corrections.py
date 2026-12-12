@@ -122,7 +122,7 @@ class CorrectionService:
             raise HTTPException(403, "此账户只有只读权限")
 
     def row(self, server_id, actor):
-        rows = [r for r in self.store.all("track") if r.get("server_id") == server_id and not r.get("missing")]
+        rows = self.store.bound_tracks(server_id)
         if len(rows) != 1:
             raise ValueError("此歌曲尚未可靠绑定 NAS 文件，请由管理员核对")
         if actor:
@@ -593,14 +593,16 @@ def install_corrections(app, store, library, navidrome, transport=None):
     def catalog(request: Request, after: int = 0):
         actor = service.actor(request)
         # Only return corrections to IDs visible to this account.
-        changed = {fid for item in store.all("correction") if item["status"] in {"verified", "undone"} for fid in item["file_ids"]}
-        candidates = sorted([library.track(fid) for fid in changed if library.track(fid).get("published_revision", 0) > max(0, after)], key=lambda r: r["published_revision"])[:50]
+        # Web jobs also publish after verification. Re-check visibility per device below.
+        candidates = store.publications(after)
         rows, cursor = [], after
         for row in candidates:
             cursor = row["published_revision"]
             try:
                 service.row(row["server_id"], actor)
-                rows.append({"id": row["server_id"], "metadata": row.get("published_metadata", {}), "revision": row.get("published_hash", row["hash"]), "sequence": row["published_revision"], "cover_art": row.get("published_cover", ""), "refs": row.get("published_refs", {})})
+                if row.get("published_server_id", row["server_id"]) != row["server_id"]:
+                    continue
+                rows.append({"id": row["server_id"], "metadata": row.get("published_metadata", {}), "revision": row.get("published_hash", row["hash"]), "sequence": row["published_revision"], "cover_art": row.get("published_cover", ""), "refs": {**row.get("published_refs", {}), **row.get("relationships", {})}})
             except HTTPException as exc:
                 if exc.status_code != 403:
                     raise

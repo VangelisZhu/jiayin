@@ -40,6 +40,7 @@ class ApplyRequest(StrictModel):
 
 
 class AnalysisRequest(StrictModel):
+    album_candidate: str = Field(default="", max_length=128)
     ids: list[str] = Field(min_length=1, max_length=10000)
     instruction: str = Field(default="检查元数据，依据候选资料提出修正建议", max_length=2000)
 

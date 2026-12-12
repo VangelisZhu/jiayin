@@ -12,9 +12,9 @@ enum class SearchKind(val label: String) { ALL("全部"), SONGS("歌曲"), ARTIS
 }
 @Keep data class SearchHistory(val query: String, val time: Long)
 @Keep data class PathRegionRule(val path: String, val region: String)
-data class SearchDocument(val id: String, val kind: SearchKind, val title: String, val subtitle: String = "", val cover: String = "", val tracks: List<String> = emptyList(), val artist: String? = null, val folder: String? = null) {
+data class SearchDocument(val id: String, val kind: SearchKind, val title: String, val subtitle: String = "", val cover: String = "", val tracks: List<String> = emptyList(), val artist: String? = null, val folder: String? = null, val keywords: String = "") {
     val nameKey = normalizeSearch(title)
-    val textKey = normalizeSearch("$title $subtitle")
+    val textKey = normalizeSearch("$title $subtitle $keywords")
 }
 data class ArtistEntry(val id: String, val name: String, val tracks: List<Track>, val profile: ArtistProfile, val region: String, val section: String)
 data class FolderNode(val path: String, val name: String, val parent: String?, val children: List<String>, val directTracks: List<String>, val allTracks: List<String>, val section: String)
@@ -70,13 +70,14 @@ class LibraryIndex private constructor(
     fun search(query: String, scope: SearchScope, category: SearchKind = SearchKind.ALL, cancellationCheck: () -> Unit = {}): List<SearchDocument> {
         val needle = normalizeSearch(query)
         if (needle.isBlank()) return emptyList()
+        val terms = needle.split(" ").filter(String::isNotBlank)
         val scored = mutableListOf<Pair<SearchDocument, Int>>()
         documents.forEachIndexed { i, d ->
             if (i % 128 == 0) cancellationCheck()
             if (scope.kind != SearchKind.ALL && d.kind != scope.kind || category != SearchKind.ALL && d.kind != category) return@forEachIndexed
             if (scope.folder != null && d.kind !in listOf(SearchKind.SONGS, SearchKind.FOLDERS)) return@forEachIndexed
             if (scope.artist != null && d.kind !in listOf(SearchKind.SONGS, SearchKind.ALBUMS)) return@forEachIndexed
-            val rank = when { d.nameKey == needle -> 0; d.nameKey.startsWith(needle) -> 1; d.nameKey.contains(needle) -> 2; d.textKey.contains(needle) -> 3; else -> return@forEachIndexed }
+            val rank = when { d.nameKey == needle -> 0; d.nameKey.startsWith(needle) -> 1; d.nameKey.contains(needle) -> 2; terms.all { it in d.textKey } -> 3; else -> return@forEachIndexed }
             if ((d.tracks.isNotEmpty() || scope.folder != null || scope.artist != null || scope.region != "全部" || scope.artistType != "全部") && d.tracks.none { matchesTrack(it, scope) }) return@forEachIndexed
             if (d.kind == SearchKind.FOLDERS && scope.folder != null && !DirectoryRegions.contains(scope.folder, d.folder.orEmpty())) return@forEachIndexed
             scored += d to rank
@@ -132,8 +133,10 @@ class LibraryIndex private constructor(
             }
             val nodes = direct.mapValues { (path, ids) -> FolderNode(path, if (path == DirectoryRegions.MISSING) "未提供路径" else path.substringAfterLast('/').ifBlank { "音乐文件夹" }, path.takeIf { it.isNotBlank() }?.substringBeforeLast('/', ""), children.getValue(path).toList(), ids.toList(), all[path].orEmpty(), if (path == DirectoryRegions.MISSING) "#" else order.section(path.substringAfterLast('/'))) }
             val docs = mutableListOf<SearchDocument>()
-            artists.forEach { a -> docs += SearchDocument(a.id, SearchKind.ARTISTS, a.name, "${a.tracks.size} 首 · ${a.region} · ${a.profile.type}", a.tracks.firstOrNull()?.cover.orEmpty(), a.tracks.map { it.id }, artist = a.id) }
-            tracks.values.forEach { t -> docs += SearchDocument(t.id, SearchKind.SONGS, t.title, "${t.artist} · ${t.performers().joinToString(" / ") { it.name }} · ${ArtistOwnership.artists(t, ownership).joinToString(" / ") { it.name }} · ${t.album} · ${t.genreNames().joinToString(" / ")}", t.cover, listOf(t.id), artistKey(t), directories[t.id]) }
+            artists.forEach { a -> docs += SearchDocument(a.id, SearchKind.ARTISTS, a.name, "${a.tracks.size} 首 · ${a.region} · ${a.profile.type}", a.tracks.firstOrNull()?.cover.orEmpty(), a.tracks.map { it.id }, artist = a.id, keywords = a.tracks.flatMap { it.aliases.orEmpty() }.distinct().joinToString(" ")) }
+            tracks.values.forEach { t -> docs += SearchDocument(t.id, SearchKind.SONGS, t.title, "${t.artist} · ${t.performers().joinToString(" / ") { it.name }} · ${ArtistOwnership.artists(t, ownership).joinToString(" / ") { it.name }} · ${t.album} · ${t.genreNames().joinToString(" / ")}", t.cover, listOf(t.id), artistKey(t), directories[t.id],
+                listOfNotNull(t.language, t.languageLabel(), t.genreFamilies().joinToString(" "), regions[t.id], t.albumVersion, t.aliases?.joinToString(" "), t.credits?.joinToString(" "), t.sharedCredits?.joinToString(" "),
+                    t.releaseDate.takeIf { it > 0 }?.let { "${it / 10000} ${it / 100000 * 10}年代" }).joinToString(" ")) }
             tracks.values.groupBy(::albumKey).forEach { (id, songs) -> val t = songs.first(); docs += SearchDocument(id, SearchKind.ALBUMS, t.album.ifBlank { "未命名专辑" }, "${t.albumCredits().joinToString(" / ") { it.name }} · ${t.albumVersion.orEmpty()} · ${songs.size} 首", t.cover, songs.sortedWith(compareBy<Track> { it.disc }.thenBy { it.number }).map { it.id }) }
             library.playlists.forEach { p -> docs += SearchDocument(p.id, SearchKind.PLAYLISTS, p.name, "${p.tracks.size} 首", p.cover, p.tracks) }
             folderOrder.forEach { path -> val f = nodes.getValue(path); docs += SearchDocument(path, SearchKind.FOLDERS, f.name, "${f.parent.orEmpty().ifBlank { "音乐文件夹" }} · ${f.allTracks.size} 首", tracks[f.allTracks.firstOrNull()]?.cover.orEmpty(), f.allTracks, folder = path) }

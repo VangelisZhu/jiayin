@@ -46,12 +46,21 @@ import com.eddyizm.tempus.jiayin.core.*
             TextButton({ sortingName = true }) { Text("设置排序名") }
             TextButton({ organize(tracks) }) { Text("整理作品归属") }
             TextButton({ correct(tracks) }) { Text("纠正作品资料") }
-            TextButton({ vm.start(ordered, true, list.name) }) { Text("随机播放") }
+            TextButton({
+                val candidates = if (category == "合作歌曲") ordered.filter { it.performers().size > 1 } else ordered
+                if (candidates.isNotEmpty()) vm.start(candidates, true, list.name)
+            }) { Text("随机播放") }
         }
-        FilterChips(listOf("歌曲", "本人专辑", "参与作品"), category) { category = it }
+        FilterChips(listOf("歌曲", "本人专辑", "参与作品", "合作歌曲"), category) { category = it }
     }, content = {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-            if (category == "歌曲") {
+            if (category == "合作歌曲") {
+                val collaborations = ordered.filter { it.performers().size > 1 }
+                if (collaborations.isEmpty()) item { Text("暂无明确的多人演唱署名", Modifier.padding(24.dp)) }
+                itemsIndexed(collaborations, key = { _, t -> t.id }) { i, t ->
+                    SongRow(t, i, action = { vm.start(collaborations, source = list.name, index = i) }, more = { menu(t) })
+                }
+            } else if (category == "歌曲") {
                 item {
                     val label = if (popular.isNotEmpty()) "热门歌曲" else "按发行日期"
                     Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {

@@ -178,31 +178,33 @@ def create_app(root=None, data=None, password=None, transport=None):
     def summary(refresh: bool = False):
         return library.summary(refresh=refresh)
 
-    def scan_task(task_id):
+    def scan_task(task_id, full=False):
         try:
             def progress(count, errors):
                 store.put("task", task_id, {"id": task_id, "kind": "scan", "status": "running",
                                            "progress": f"已读取 {count} 首，{errors} 个文件需要单独检查"})
-            result = library.scan(progress)
+            result = library.scan(progress, full=full)
             store.put("task", task_id, {"id": task_id, "kind": "scan", "status": "completed", "result": result})
         except Exception as exc:
             store.put("task", task_id, {"id": task_id, "kind": "scan", "status": "failed", "error": type(exc).__name__})
 
     @app.post("/api/scan")
-    def scan(background: BackgroundTasks):
+    def scan(background: BackgroundTasks, full: bool = False):
         if library.worker.locked() or any(t["status"] == "running" and t["kind"] == "scan" for t in store.all("task")):
             raise ValueError("文件任务进行中，请完成或暂停后再体检")
         task = {"id": uid(), "kind": "scan", "status": "running"}
         store.put("task", task["id"], task)
-        background.add_task(scan_task, task["id"])
+        background.add_task(scan_task, task["id"], full)
         return task
 
     @app.get("/api/tracks")
     def tracks(q: str = "", issue: str = "", offset: int = 0, limit: int = 50):
         matches = {f["file_id"] for f in library.findings() if not issue or f["kind"] == issue} if issue else None
-        rows = [r for r in store.all("track") if not r.get("missing") and (matches is None or r["id"] in matches)]
-        if q:
-            rows = [r for r in rows if q.casefold() in json.dumps(r["metadata"], ensure_ascii=False).casefold() or q.casefold() in r["path"].casefold()]
+        _, indexed, _ = app.state.studio.read()
+        query = norm(q)
+        search = app.state.studio.search
+        rows = [r for fid, r in indexed.items() if (matches is None or fid in matches)
+                and (not query or query in search.get(fid, ""))]
         return {"total": len(rows), "ids": [r["id"] for r in rows], "items": rows[max(offset, 0):max(offset, 0) + min(max(limit, 1), 100)]}
 
     @app.get("/api/findings")
@@ -217,14 +219,12 @@ def create_app(root=None, data=None, password=None, transport=None):
     def groups(kind: Literal["artists", "albums"], q: str = "", offset: int = 0):
         from collections import defaultdict
         grouped = {}
-        for row in store.all("track"):
-            if row.get("missing"):
-                continue
+        for row in app.state.studio.read()[1].values():
             m = row["metadata"]
             if kind == "artists":
                 labels = [(m["artist_ids"][i] if len(m["artist_ids"]) == len(m["artists"]) else name.casefold(), name) for i, name in enumerate(m["artists"])]
             else:
-                key = m["release_id"] or json.dumps([m["album"], m["album_artist_ids"] or m["album_artists"], m["date"], m["album_version"]], ensure_ascii=False)
+                key = release_key(row)
                 labels = [(key, m["album"] or "未命名专辑")]
             for key, name in labels:
                 if q and q.casefold() not in (name + " " + m["album_version"] + " " + " ".join(m["album_artists"])).casefold():
@@ -267,7 +267,7 @@ def create_app(root=None, data=None, password=None, transport=None):
 
     @app.get("/api/tasks")
     def tasks():
-        return [{k: v for k, v in task.items() if k != "error" or task["status"] == "failed"}
+        return [{k: v for k, v in task.items() if k != "files" and (k != "error" or task["status"] == "failed")}
                 for task in store.all("task")]
 
     @app.get("/api/jobs")
@@ -408,7 +408,12 @@ def create_app(root=None, data=None, password=None, transport=None):
                         task["status"] = "paused"
                         store.put("task", task_id, task)
                         return
-                    candidates.extend(metadata.candidates(row))
+                    if body.album_candidate:
+                        evidence = app.state.album_evidence(body.album_candidate, row)
+                        if evidence:
+                            candidates.append(evidence)
+                    else:
+                        candidates.extend(metadata.candidates(row))
                 if store.get("task", task_id).get("cancel"):
                     task = store.get("task", task_id); task["status"] = "paused"; store.put("task", task_id, task)
                     return
@@ -554,7 +559,7 @@ def create_app(root=None, data=None, password=None, transport=None):
             export_path = exports / (uid() + ".zip")
             with zipfile.ZipFile(export_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
                 # Deliberate allowlist: never export vault, secrets, auth, session DB or raw config.
-                for kind in ("track", "change", "job", "identity", "server-before", "verification"):
+                for kind in ("track", "change", "job", "identity", "server-before", "verification", "ignored", "relation-event"):
                     archive.writestr(kind + ".json", json.dumps(store.all(kind), ensure_ascii=False))
                 archive.writestr("correction.json", json.dumps([{k: v for k, v in c.items() if k != "device_digest"} for c in store.all("correction")], ensure_ascii=False))
                 for cover in (store.path / "artwork").glob("*.jpg"):
@@ -570,6 +575,9 @@ def create_app(root=None, data=None, password=None, transport=None):
     install_corrections(app, store, library, navidrome, transport)
     from .ownership import install_ownership
     install_ownership(app, store, library, app.state.corrections)
+    from .catalog import release_key, norm
+    from .studio import install_studio
+    install_studio(app, store, library, apply)
 
     static = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static), name="static")

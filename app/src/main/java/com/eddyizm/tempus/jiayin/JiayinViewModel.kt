@@ -204,7 +204,7 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
         val ownership = withContext(Dispatchers.IO) { OwnershipRepository(repo).effective() }
         val personalOwnership = withContext(Dispatchers.IO) { OwnershipRepository(repo).personal().map { it.trackId }.toSet() }
         val index = withContext(Dispatchers.Default) { LibraryIndex.build(local.first, artists, rules, AndroidNameOrdering(), ownership) }
-        val recommendations = withContext(Dispatchers.Default) { RecommendationEngine.recommend(local.first.tracks, local.second, System.currentTimeMillis() / 86_400_000 + batch, ownership = ownership) }
+        val recommendations = withContext(Dispatchers.Default) { RecommendationEngine.recommend(local.first.tracks, local.second, System.currentTimeMillis() / 86_400_000 + batch, ownership = ownership, owned = local.first.playlists.flatMap { it.tracks }.toSet()) }
         if (expected != refreshNumber) return
         mutable.update { it.copy(configured = repo.configured, loading = false, library = local.first, records = local.second, artists = artists, recommendations = recommendations, pending = local.third, uncertain = uncertain, index = index, regionRules = rules, personalOwnership = personalOwnership) }
         if (search.value.active) updateSearch(search.value.query)
@@ -452,7 +452,7 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
     fun dislike(track: Track) = task { withContext(Dispatchers.IO) { repo.dislike(track.id) }; refreshLocal(); message("以后不再推荐这首歌") }
     fun recommendations(from: Track? = null) = task {
         batch++
-        val result = withContext(Dispatchers.Default) { RecommendationEngine.recommend(state.value.library.tracks, state.value.records, System.currentTimeMillis() / 86_400_000 + batch, from = from, ownership = state.value.index.ownership) }
+        val result = withContext(Dispatchers.Default) { RecommendationEngine.recommend(state.value.library.tracks, state.value.records, System.currentTimeMillis() / 86_400_000 + batch, from = from, ownership = state.value.index.ownership, owned = state.value.library.playlists.flatMap { it.tracks }.toSet()) }
         mutable.update { it.copy(recommendations = result) }
     }
     fun rediscover() = task {

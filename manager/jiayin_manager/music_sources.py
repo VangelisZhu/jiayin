@@ -123,6 +123,10 @@ class MusicSources:
             elif kind == "album":
                 row = self.get("https://music.163.com/api/album/" + sid, {"ext": "true", "id": sid, "offset": 0, "total": "true", "limit": 100})["album"]
                 item["values"] = {"album": row["name"], "album_artists": [a["name"] for a in row.get("artists", [])]}
+                item["tracks"] = [{"title": self.clean(t.get("name")), "duration": (t.get("duration") or t.get("dt") or 0)/1000,
+                                   "track": t.get("no", 0), "disc": t.get("disc", 1),
+                                   "artists": [a["name"] for a in t.get("artists", t.get("ar", []))]}
+                                  for t in row.get("songs", [])[:500]]
                 if row.get("publishTime"):
                     item["values"]["date"] = time.strftime("%Y-%m-%d", time.gmtime(row["publishTime"] / 1000))
                 item["cover_url"] = row.get("picUrl", "")
@@ -133,6 +137,9 @@ class MusicSources:
         elif kind == "album":
             row = self.get("https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg", {"albummid": sid, "format": "json"}, "qq")["data"]
             item["values"] = {"album": row["name"], "album_artists": [row["singername"]]}
+            item["tracks"] = [{"title": self.clean(t.get("songname") or t.get("name")), "duration": t.get("interval", 0),
+                               "track": t.get("belongCD", t.get("index_album", 0)), "disc": t.get("index_cd", 1),
+                               "artists": [a["name"] for a in t.get("singer", [])]} for t in row.get("list", [])[:500]]
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", row.get("aDate", "")):
                 item["values"]["date"] = row["aDate"]
             if isinstance(row.get("genre"), str) and row["genre"].strip():

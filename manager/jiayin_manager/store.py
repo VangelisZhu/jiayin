@@ -26,6 +26,8 @@ class Store:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS documents(kind TEXT, id TEXT, body TEXT NOT NULL,
                 PRIMARY KEY(kind,id));
+            CREATE INDEX IF NOT EXISTS track_server_id ON documents(json_extract(body,'$.server_id')) WHERE kind='track';
+            CREATE INDEX IF NOT EXISTS track_publication ON documents(json_extract(body,'$.published_revision')) WHERE kind='track';
             CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS document_versions(kind TEXT PRIMARY KEY, version INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS track_version_insert AFTER INSERT ON documents
@@ -62,6 +64,11 @@ class Store:
                 self.db.rollback()
                 raise
 
+    def put_many(self, entries):
+        with self.transaction() as db:
+            db.executemany("INSERT INTO documents VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body WHERE body<>excluded.body",
+                           ((kind, key, json.dumps(value, ensure_ascii=False)) for kind, key, value in entries))
+
     def put(self, kind, key, value):
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO documents VALUES(?,?,?)", (kind, key, json.dumps(value, ensure_ascii=False)))
@@ -75,6 +82,22 @@ class Store:
     def all(self, kind):
         with self.lock:
             rows = self.db.execute("SELECT body FROM documents WHERE kind=? ORDER BY rowid", (kind,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def bound_tracks(self, server_id):
+        with self.lock:
+            rows = self.db.execute("""SELECT body FROM documents WHERE kind='track'
+                AND json_extract(body,'$.server_id')=? AND NOT COALESCE(json_extract(body,'$.missing'),0)""", (server_id,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def publications(self, after):
+        with self.lock:
+            rows = self.db.execute("""SELECT body FROM documents WHERE kind='track'
+                AND json_extract(body,'$.published_revision')>?
+                AND json_extract(body,'$.server_id') IS NOT NULL
+                AND NOT COALESCE(json_extract(body,'$.missing'),0)
+                AND COALESCE(json_extract(body,'$.published_hash'),json_extract(body,'$.hash'))=json_extract(body,'$.hash')
+                ORDER BY json_extract(body,'$.published_revision') LIMIT 50""", (max(0,after),)).fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def track_revision(self):
