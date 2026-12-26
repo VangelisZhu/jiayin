@@ -43,7 +43,28 @@ class PlaylistInteractionTest {
                 ins.runOnMainSync { vm.command("pause") }
                 await { !PlaybackHub.state.value.playing }
                 val queue = PlaybackHub.state.value.queue
-                click("我的"); click("Gesture list"); node("Fixture 2")
+                click("我的")
+                await {
+                    val visible = nodes()
+                    if (visible.any { it.isVisibleToUser && it.text?.toString() == "Gesture list" }) true
+                    else {
+                        visible.firstOrNull { it.isScrollable }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                        SystemClock.sleep(350)
+                        false
+                    }
+                }
+                click("Gesture list")
+                node("管理歌单")
+                // Scroll the header out of the way before targeting the first duplicate.
+                await {
+                    val visible = nodes()
+                    if (visible.any { it.isVisibleToUser && it.text?.toString() == "Fixture 2" && bounds(it).height() > 24 }) true
+                    else {
+                        visible.firstOrNull { it.isScrollable }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                        SystemClock.sleep(450)
+                        false
+                    }
+                }
                 val row = bounds(node("Fixture 2")); val scale = context.resources.displayMetrics.density
                 swipe(row.centerX().toFloat(), row.centerY().toFloat(), -28 * scale, 0f)
                 assertFalse(nodes().any { it.text?.toString()?.startsWith("从「") == true })
@@ -76,7 +97,7 @@ class PlaylistInteractionTest {
         }
     }
     private fun await(predicate: () -> Boolean) { val end = SystemClock.elapsedRealtime() + 18000; while (!predicate()) { check(SystemClock.elapsedRealtime() < end) { "Timed out" }; SystemClock.sleep(100) } }
-    private fun nodes(): List<AccessibilityNodeInfo> { ins.uiAutomation.clearCache(); val root = ins.uiAutomation.rootInActiveWindow ?: return emptyList(); val all = mutableListOf<AccessibilityNodeInfo>(); val q = ArrayDeque<AccessibilityNodeInfo>(); q.add(root); while(q.isNotEmpty()) { val n=q.removeFirst(); all.add(n); repeat(n.childCount) { n.getChild(it)?.let(q::add) } }; return all }
+    private fun nodes(): List<AccessibilityNodeInfo> { if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache(); val root = ins.uiAutomation.rootInActiveWindow ?: return emptyList(); val all = mutableListOf<AccessibilityNodeInfo>(); val q = ArrayDeque<AccessibilityNodeInfo>(); q.add(root); while(q.isNotEmpty()) { val n=q.removeFirst(); all.add(n); repeat(n.childCount) { n.getChild(it)?.let(q::add) } }; return all }
     private fun node(label: String): AccessibilityNodeInfo { repeat(50) { nodes().firstOrNull { (it.text?.toString() == label || it.contentDescription?.toString() == label) && it.isVisibleToUser }?.let { return it }; SystemClock.sleep(100) }; error("Missing $label: ${nodes().mapNotNull { it.text ?: it.contentDescription }}") }
     private fun bounds(n: AccessibilityNodeInfo) = Rect().also(n::getBoundsInScreen)
     private fun click(label: String) {
@@ -95,6 +116,16 @@ class PlaylistInteractionTest {
         tap(previous.centerX().toFloat(), previous.centerY().toFloat())
     }
     private fun more(title: String) {
+        await {
+            val visible = nodes()
+            if (visible.any { it.contentDescription?.toString() == "歌曲操作" && it.isVisibleToUser } &&
+                visible.any { it.isVisibleToUser && it.text?.toString() == title }) true
+            else {
+                visible.firstOrNull { it.isScrollable }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                SystemClock.sleep(400)
+                false
+            }
+        }
         val y = bounds(node(title)).centerY()
         val icon = nodes().filter { it.contentDescription?.toString() == "歌曲操作" && it.isVisibleToUser }.minBy { kotlin.math.abs(bounds(it).centerY() - y) }
         val r = bounds(icon); tap(r.centerX().toFloat(), r.centerY().toFloat())

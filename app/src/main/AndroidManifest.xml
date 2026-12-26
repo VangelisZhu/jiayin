@@ -106,6 +106,11 @@
         </service>
 
         <service
+            android:name="androidx.media3.exoplayer.scheduler.PlatformScheduler$PlatformSchedulerService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="true" />
+
+        <service
             android:name=".service.DownloaderService"
             android:exported="true"
             android:foregroundServiceType="dataSync">

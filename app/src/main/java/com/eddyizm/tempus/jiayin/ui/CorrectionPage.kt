@@ -36,6 +36,24 @@ data class CorrectionTarget(val tracks: List<Track> = emptyList(), val kind: Str
     var selected by remember { mutableStateOf<JsonObject?>(null) }
     var request by remember { mutableStateOf<JsonObject?>(null) }
     var requests by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var shared by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var local by remember { mutableStateOf<List<String>>(emptyList()) }
+    var checkedAt by remember { mutableStateOf("") }
+    var refreshError by remember { mutableStateOf("") }
+    suspend fun refreshProgress() {
+        val store = com.eddyizm.tempus.jiayin.data.OwnershipRepository(repo)
+        val index = vm.state.value.index
+        local = vm.state.value.personalOwnership.mapNotNull { id ->
+            index.tracks[id]?.let { it.title + " → " + index.ownership[id]?.name.orEmpty() }
+        }
+        requests = client.request("corrections").asJsonArray.map { it.asJsonObject }.reversed()
+        checkedAt = java.text.DateFormat.getTimeInstance().format(java.util.Date())
+        refreshError = try {
+            shared = store.requests()
+            ""
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { "共享归属暂时无法更新，请检查权限或稍后刷新" }
+    }
     var bulk by remember { mutableStateOf(false) }
     val editable = remember { mutableStateMapOf<String, String>() }
     val checked = remember { mutableStateMapOf<String, Boolean>() }
@@ -63,8 +81,8 @@ data class CorrectionTarget(val tracks: List<Track> = emptyList(), val kind: Str
     LaunchedEffect(page) {
         if (page == "requests") while (isActive) {
             delay(5000)
-            try { requests = client.request("corrections").asJsonArray.map { it.asJsonObject }.reversed() }
-            catch (e: CancellationException) { throw e } catch (_: Exception) { }
+            if (!busy) try { refreshProgress() }
+            catch (e: CancellationException) { throw e } catch (_: Exception) { refreshError = "更新失败，已保留列表。请检查连接后点刷新" }
         }
     }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -84,8 +102,8 @@ data class CorrectionTarget(val tracks: List<Track> = emptyList(), val kind: Str
                         Text("${repo.user} · ${if (!approved) "等待管理员批准加入" else when (role) { "direct" -> "可直接修改"; "request" -> "提交修改申请"; else -> "只读" }}")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton({ page = "home" }, enabled = !busy) { Text("纠正资料") }
-                            TextButton({ launch { requests = client.request("corrections").asJsonArray.map { it.asJsonObject }.reversed(); page = "requests" } }, enabled = !busy && approved) { Text("我的申请") }
-                            TextButton({ launch { member = client.request("me").asJsonObject.getAsJsonObject("member"); vm.refreshCorrections(); if (page == "requests") requests = client.request("corrections").asJsonArray.map { it.asJsonObject }.reversed(); message = "已刷新权限，正在更新已核对资料" } }, enabled = !busy) { Text("刷新") }
+                            TextButton({ launch { page = "requests"; refreshProgress() } }, enabled = !busy && approved) { Text("我的申请") }
+                            TextButton({ launch { member = client.request("me").asJsonObject.getAsJsonObject("member"); vm.refreshCorrections(); if (page == "requests") refreshProgress(); message = "已刷新权限，正在更新已核对资料" } }, enabled = !busy) { Text("刷新") }
                             TextButton({ launch { client.request("logout", JsonObject()); repo.vault.remove("${repo.account}.manager-member"); member = null; page = "connect" } }, enabled = !busy) { Text("断开整理") }
                         }
                         if (!approved) Text("请管理员打开网页后台 → 成员与权限，批准此账户。")
@@ -144,11 +162,19 @@ data class CorrectionTarget(val tracks: List<Track> = emptyList(), val kind: Str
                                 val r = client.request("corrections/${request!!.str("id")}/submit", JsonObject()).asJsonObject; page = "home"; message = if (r.str("status") == "pending") "已提交申请，等待管理员审核" else "已确认，后台任务正在处理；请在我的申请查看进度" } }, enabled = !busy) { Text(if (role == "direct") "确认并应用" else "提交修改申请") }
                             TextButton({ page = "edit" }, enabled = !busy) { Text("返回调整") }
                         } else if (page == "requests") {
-                            Text("最近 50 条记录，每 5 秒刷新；完整历史可在网页后台查看。", style = MaterialTheme.typography.bodySmall)
+                            Text("整理进度 · 最近更新 " + checkedAt.ifBlank { "等待连接" })
+                            if (refreshError.isNotEmpty()) Text(refreshError, color = MaterialTheme.colorScheme.error)
+                            Text("个人整理 · 仅当前账户 · " + local.size + " 首", style = MaterialTheme.typography.titleMedium)
+                            local.take(5).forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                            Text("共享归属 · 在歌手页的作品归属中查看或撤回", style = MaterialTheme.typography.titleMedium)
+                            shared.take(50).forEach { entry ->
+                                Text(ownershipStatus(entry.str("status")) + " · " + entry.str("note") + " " + entry.str("reason"))
+                            }
+                            Text("资料纠正 · 最近 50 条，每 5 秒刷新", style = MaterialTheme.typography.titleMedium)
                             if (requests.isEmpty()) Text("尚无修改申请。")
                             requests.forEach { r -> OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(r.objects("preview").map { it.str("title") }.distinct().joinToString("、"))
-                                Text(when (r.str("status")) { "draft" -> "草稿"; "pending" -> "待审核"; "approved" -> "已批准"; "executing" -> "正在执行"; "waiting_playback" -> "等待歌曲播放结束"; "awaiting_scan" -> "已写入，等待扫描核对"; "verified" -> "已完成核对"; "undone" -> "已回退"; "rejected" -> "已拒绝"; "paused" -> "已暂停"; else -> "处理未完成" })
+                                Text(when (r.str("status")) { "draft" -> "草稿"; "pending" -> "待审核"; "approved" -> "已批准"; "executing" -> "正在执行"; "waiting_playback" -> "等待歌曲播放结束"; "awaiting_scan" -> "已写入，等待扫描核对"; "verified" -> "已完成核对"; "undone" -> "已回退"; "rejected" -> "已拒绝"; "paused" -> "已暂停，可在后台查看原因"; "failed" -> "执行失败，请核对原因后重试"; else -> "处理未完成" })
                                 if (r.str("stage").isNotBlank() && r.str("status") == "executing") Text(r.str("stage"))
                                 r.getAsJsonObject("review")?.let { Text("审核：" + it.str("reason")) }; if (r.str("error").isNotBlank()) Text(r.str("error"))
                             } } }

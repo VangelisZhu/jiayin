@@ -51,7 +51,12 @@ private data class PlayerBrowseOrigin(val route: String, val previous: String, v
 @Composable private fun JiayinSessionApp(vm: JiayinViewModel, openPlayer: Boolean, pageStates: androidx.compose.runtime.saveable.SaveableStateHolder, pageKey: (String) -> String) {
     val serverUi by vm.servers.collectAsState()
     val ui by vm.state.collectAsState()
-    val searchState by vm.search.collectAsState()
+    val searchInput by vm.search.collectAsState()
+    var onlyDownloaded by rememberSaveable(vm.repo.account) { mutableStateOf(false) }
+    val searchState = remember(searchInput, onlyDownloaded, ui.availableIds) {
+        if (onlyDownloaded) searchInput.copy(hits = searchInput.hits.filter { hit -> hit.tracks.any(ui.availableIds::contains) }, offlineOnly = true)
+        else searchInput
+    }
     var searchReturn by remember { mutableStateOf(vm.searchOrigin) }
     val playback by PlaybackHub.state.collectAsState()
     var route by rememberSaveable { mutableStateOf("home") }
@@ -160,7 +165,7 @@ private data class PlayerBrowseOrigin(val route: String, val previous: String, v
                             val density = androidx.compose.ui.platform.LocalDensity.current
                             val inputSpace = LocalPhoneLayout.current.height - with(density) { WindowInsets.ime.getBottom(this).toDp() }
                             val showMini = !searchState.active || !WindowInsets.isImeVisible || inputSpace >= 240.dp
-                            if (playback.current != null && showMini) MiniPlayer(playback, showPlayer, { vm.command("toggle") }, { miniQueue = true }, visible = !player)
+                            if (playback.current != null && showMini) MiniPlayer(playback, showPlayer, { vm.command("toggle") }, { miniQueue = true }, visible = !player, compact = searchState.active && WindowInsets.isImeVisible)
                             if (!searchState.active) NavigationBar(modifier = if (LocalPhoneLayout.current.shortWindow) Modifier.height(56.dp) else Modifier, windowInsets = WindowInsets(0, 0, 0, 0), containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
                                 listOf(Triple("home", "首页", R.drawable.ic_home), Triple("library", "曲库", R.drawable.ic_albums), Triple("search", "搜索", R.drawable.ic_search), Triple("my", "我的", R.drawable.ic_favorite)).forEach { (id, label, icon) ->
                                     NavigationBarItem(route == id, { playerOrigin = null; detailTrail = emptyList(); searchReturn = null; route = id }, icon = { AppIcon(icon, label) }, label = if (LocalPhoneLayout.current.shortWindow) null else { { Text(label, fontSize = 12.sp) } })
@@ -172,7 +177,7 @@ private data class PlayerBrowseOrigin(val route: String, val previous: String, v
                     Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                         Box(if (searchState.active) Modifier.fillMaxSize().clearAndSetSemantics { } else Modifier.fillMaxSize()) {
                         if (!searchState.active) pageStates.SaveableStateProvider(pageKey(vm.repo.account + ":" + if (route == "detail") "detail:${collection?.id}" else route)) { when (route) {
-                            "home" -> HomePage(ui, vm, openCollection, openRoute, showPlayer, { menuTrack = it }, { newPlaylist = true })
+                            "home" -> HomePage(ui, vm, openCollection, openRoute, showPlayer, { menuTrack = it }, { newPlaylist = true }, { openSearch(SearchScope()) })
                             "library" -> LibraryPage(ui, vm, openCollection, { menuTrack = it }, openSearch, searchReturn?.entryFolder, restoreSearch)
                             "search" -> SearchBrowser(ui, vm, openCollection, openSearch)
                             "my" -> MyPage(ui, vm, openCollection, openRoute, { newPlaylist = true })
@@ -211,7 +216,7 @@ private data class PlayerBrowseOrigin(val route: String, val previous: String, v
                                     previousRoute = route; parentCollection = null; collection = target; vm.selectedCollection = target; route = "detail"
                                 }
                             }
-                        }, { menuTrack = it }) }
+                        }, { menuTrack = it }, { onlyDownloaded = it }) }
                         if (ui.loading) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
                     }
                 }
@@ -222,6 +227,14 @@ private data class PlayerBrowseOrigin(val route: String, val previous: String, v
                         })
                     }
                 }
+                ui.preparing?.let { title ->
+                    Surface(Modifier.align(Alignment.TopCenter).statusBarsPadding(), shape = RoundedCornerShape(16.dp), tonalElevation = 5.dp) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("  " + title, maxLines = 1, fontSize = 13.sp)
+                        }
+                    }
+                }
                 if (player) SnackbarHost(snack, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(16.dp))
                 if (miniQueue) QueueSheet(ui, playback, vm) { miniQueue = false }
             }
@@ -229,8 +242,8 @@ private data class PlayerBrowseOrigin(val route: String, val previous: String, v
         val editor by vm.serverEditor.collectAsState()
         editor?.let { ServerEditorPage(vm, it) }
         menuTrack?.let { song ->
-            ModalBottomSheet(onDismissRequest = { menuTrack = null }) {
-                Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 30.dp)) {
+            ModalBottomSheet(onDismissRequest = { menuTrack = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+                Column(Modifier.navigationBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 30.dp)) {
                     Text(song.title, style = MaterialTheme.typography.titleLarge); Text(song.artist, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(16.dp))
                     SheetAction(R.drawable.ic_skip_next, "下一首播放") { vm.command("insert") { putString("track", song.id); putBoolean("next", true) }; menuTrack = null }
@@ -316,30 +329,35 @@ private data class PlayerBrowseOrigin(val route: String, val previous: String, v
         if (index == null) Cover(track.cover, Modifier.size(52.dp), 10) else Text(if (playing) "♫" else (index + 1).toString(), Modifier.width(32.dp), fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
         Column(Modifier.weight(1f).padding(start = if (index == null) 14.dp else 4.dp)) {
             Text(track.title, fontWeight = FontWeight.Medium, color = if (playing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(reason ?: "${track.artist} · ${track.album}", Modifier.padding(top = 5.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(reason ?: listOf(track.artist, track.album).filter { it.isNotBlank() }.distinct().joinToString(" · "), Modifier.padding(top = 5.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (track.starred) AppIcon(R.drawable.ic_favorite, "已喜欢", Modifier.size(14.dp), MaterialTheme.colorScheme.primary)
         if (more != null) IconAction(R.drawable.ic_more_vert, "歌曲操作", action = more)
     }
 }
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-@Composable fun HomePage(ui: HomeState, vm: JiayinViewModel, collection: (MusicList) -> Unit, route: (String) -> Unit, player: () -> Unit, menu: (Track) -> Unit, newPlaylist: () -> Unit) {
+@Composable fun HomePage(ui: HomeState, vm: JiayinViewModel, collection: (MusicList) -> Unit, route: (String) -> Unit, player: () -> Unit, menu: (Track) -> Unit, newPlaylist: () -> Unit, search: () -> Unit = { route("search") }) {
     val tracks = ui.library.tracks
     val current by remember { PlaybackHub.state.map { it.current }.distinctUntilChanged() }.collectAsState(initial = null)
+    val pinKey = vm.repo.account + ".homepage-pin"
+    var pin by remember(pinKey) { mutableStateOf(vm.repo.settings.getString(pinKey, null)) }
+    val playlists = remember(ui.library.playlists, pin) { ui.library.playlists.sortedByDescending { it.id == pin } }
     val newest = remember(tracks) { tracks.sortedByDescending { it.created } }
     LazyColumn(Modifier.fillMaxSize()) {
-        item { PageTitle("家音", if (ui.loading) ui.status else "音乐在家，随时随地听") { IconAction(R.drawable.ic_search, "搜索") { route("search") } } }
+        item { PageTitle("家音", if (ui.loading) ui.status else "音乐在家，随时随地听") { IconAction(R.drawable.ic_search, "搜索曲库", action = search) } }
         if (tracks.isEmpty()) item { EmptyState(if (ui.loading) "正在整理你的曲库…" else "曲库还没有同步", if (ui.loading) ui.status else "连接 NAS 后即可浏览家里的音乐") { vm.sync() } }
         else {
             current?.let { t -> item {
                 Row(Modifier.padding(horizontal = 24.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(MaterialTheme.colorScheme.surfaceVariant).clickable(onClick = player).padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) { Text("继续听", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary); Text(t.title, Modifier.padding(top = 9.dp), fontSize = 22.sp, maxLines = 1); Text(t.artist, Modifier.padding(top = 6.dp), fontSize = 12.sp) }
-                    Cover(t.cover, Modifier.size(86.dp), 18)
+                    val wantsPlay by remember { PlaybackHub.state.map { it.wantsPlay }.distinctUntilChanged() }.collectAsState(initial = false)
+                    IconAction(if (wantsPlay) R.drawable.ic_pause else R.drawable.ic_play, if (wantsPlay) "暂停当前歌曲" else "播放当前歌曲") { vm.command("toggle") }
+                    Cover(t.cover, Modifier.size(68.dp), 16)
                 }
             } }
             item {
                 ActionPair(Modifier.padding(horizontal = LocalPhoneLayout.current.gutter, vertical = 18.dp),
-                    first = { m -> FilledTonalButton({ vm.discover(); player() }, m.heightIn(min = 52.dp)) { AppIcon(R.drawable.ic_shuffle, "随机"); Spacer(Modifier.width(8.dp)); Text("随便听听") } },
+                    first = { m -> FilledTonalButton({ vm.discover { player() } }, m.heightIn(min = 52.dp)) { AppIcon(R.drawable.ic_shuffle, "随机"); Spacer(Modifier.width(8.dp)); Text("随便听听") } },
                     second = { m -> OutlinedButton({ collection(MusicList("favorites", "我喜欢", tracks.filter { it.starred }.map { it.id })) }, m.heightIn(min = 52.dp)) { AppIcon(R.drawable.ic_favorite, "喜欢"); Spacer(Modifier.width(8.dp)); Text("我喜欢") } })
             }
             item { SectionTitle("为你挑选", "查看全部") { route("recommend") } }
@@ -352,8 +370,12 @@ private data class PlayerBrowseOrigin(val route: String, val previous: String, v
             item { SectionTitle("我的歌单", "新建", newPlaylist) }
             if (ui.library.playlists.isEmpty()) item { Text("给喜欢的歌，留一个位置。", Modifier.padding(horizontal = 24.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp) }
             item { LazyRow(contentPadding = PaddingValues(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                items(ui.library.playlists, key = { it.id }) { p -> Column(Modifier.width(136.dp).clickable { collection(p) }) {
+                items(playlists, key = { it.id }) { p -> Column(Modifier.width(136.dp).clickable { collection(p) }) {
                     PlaylistCover(p, tracks, Modifier.size(136.dp)); Text(p.name, Modifier.padding(top = 9.dp), maxLines = 1, fontSize = 14.sp); Text("${p.tracks.size} 首${if (p.pending) " · 待同步" else ""}", Modifier.padding(top = 4.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton({
+                        pin = if (pin == p.id) null else p.id
+                        vm.repo.settings.edit().putString(pinKey, pin).apply()
+                    }) { Text(if (pin == p.id) "取消置顶" else "首页置顶", fontSize = 12.sp) }
                 } }
             } }
             item { SectionTitle("最近加入", "全部") { collection(MusicList("new", "最近加入", newest.map { it.id })) } }

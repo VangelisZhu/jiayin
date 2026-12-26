@@ -88,7 +88,7 @@ class PlayerInteractionTest {
                 rect = bounds(node("Fixture lyric line 1"))
                 val target = bounds(node("Fixture lyric line 2"))
                 gesture(rect.centerX().toFloat(), rect.centerY().toFloat(), target.centerX().toFloat(), target.centerY().toFloat(), 3200)
-                await("long hold and drag seeks") { PlaybackHub.state.value.queue.positionMs >= 7900 }
+                await("long hold and drag seeks the selected line") { PlaybackHub.state.value.queue.positionMs in 7900L..8100L }
                 click("唱片")
                 instrumentation.runOnMainSync {
                     assertTrue(controller.isSessionCommandAvailable(SessionCommand(PlaybackHub.FAVORITE, Bundle.EMPTY)))
@@ -99,7 +99,10 @@ class PlayerInteractionTest {
                 assertEquals(queue.current?.key, PlaybackHub.state.value.queue.current?.key)
                 instrumentation.runOnMainSync { vm.download(server.tracks.take(3)); vm.watchDownloads(true) }
                 instrumentation.runOnMainSync { DownloadUtil.getDownloadManager(context).requirements = Requirements(0) }
-                await("three completed downloads", 20000) { server.tracks.take(3).all { DownloadUtil.getDownloadManager(context).downloadIndex.getDownload(com.eddyizm.tempus.jiayin.data.AccountDownloads.requestFor(context, repo.account, it.id)!!.requestId)?.state == Download.STATE_COMPLETED } }
+                await("three completed downloads", 20000) {
+                    val ids = com.eddyizm.tempus.jiayin.data.AccountDownloads.completedIds(context, repo.account)
+                    server.tracks.take(3).all { it.id in ids && it.id in vm.state.value.availableIds }
+                }
                 instrumentation.runOnMainSync { vm.pauseAllDownloads(true) }
                 await("all downloads paused") { DownloadUtil.getDownloadManager(context).downloadsPaused }
                 instrumentation.runOnMainSync { vm.pauseAllDownloads(false) }
@@ -114,7 +117,7 @@ class PlayerInteractionTest {
                 node(server.tracks[3].title)
                 SystemClock.sleep(500)
                 instrumentation.runOnMainSync { vm.command("pause") }
-                click("歌词")
+                click("打开歌词")
                 node("这首歌还没有歌词")
                 click("这首歌还没有歌词")
                 node("打开歌词") // Empty/error/loading panels also have an ordinary tap target.

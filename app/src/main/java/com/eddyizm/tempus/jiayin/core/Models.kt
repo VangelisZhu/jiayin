@@ -60,6 +60,29 @@ fun artistCollection(artist: ArtistRef, tracks: List<Track>, cover: String = "")
     val discovery: DiscoveryState? = null,
 ) { val current: QueueEntry? get() = entries.getOrNull(index) }
 
+@Keep data class QueueCheckpoint(val key: String, val index: Int, val position: Long) {
+    fun applyTo(queue: QueueState): QueueState =
+        if (queue.index == index && queue.current?.key == key) queue.copy(positionMs = position.coerceAtLeast(0)) else queue
+}
+
+/** Logical indices are stable even when only a small part of a library is decoded. */
+data class PlaybackWindow(val first: Int, val end: Int) {
+    val size get() = end - first
+    fun includes(index: Int) = index in first until end
+    companion object {
+        fun around(count: Int, index: Int) = if (count <= 48) PlaybackWindow(0, count)
+            else PlaybackWindow((index - 8).coerceAtLeast(0), (index + 24).coerceAtMost(count))
+    }
+}
+
+fun QueueState.modeLabel() = when {
+    repeat == 1 -> if (shuffled) "随机 · 单曲循环" else "单曲循环"
+    repeat == 2 -> if (shuffled) "随机 · 列表循环" else "列表循环"
+    discovery?.enabled == true -> if (shuffled) "随机 · 无限续播" else "无限续播"
+    shuffled -> "随机播放"
+    else -> "顺序播放"
+}
+
 @Keep data class DiscoveryState(val enabled: Boolean = true, val roundIds: List<String> = emptyList(), val recent: List<String> = emptyList(), val relaxedNotified: Boolean = false)
 
 enum class PauseCause { NONE, USER, FOCUS, HEADSET, SLEEP, NETWORK, RESTORED }

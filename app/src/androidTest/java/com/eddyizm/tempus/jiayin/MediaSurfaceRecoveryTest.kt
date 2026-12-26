@@ -93,6 +93,16 @@ class MediaSurfaceRecoveryTest {
         }
     }
 
+    @Test(timeout = 100000) fun singleRepeatAfterTranscodedSeekReturnsToAbsoluteZero() = runBlocking {
+        fixture(transcode = true) { vm, _, server, _, platform ->
+            main { vm.command("repeat"); platform.transportControls.seekTo(26000L) }
+            await("transcoded tail") { 26 in server.offsets && PlaybackHub.state.value.queue.positionMs >= 26000L }
+            val key = PlaybackHub.state.value.queue.current?.key
+            await("repeat from zero") { PlaybackHub.state.value.let { it.playing && it.queue.positionMs in 0..2200 && it.queue.current?.key == key } }
+            await("past old tail duration") { PlaybackHub.state.value.let { it.queue.positionMs in 5300..8000 && it.queue.current?.key == key } }
+        }
+    }
+
     @Test(timeout = 100000) fun downloadedOfflineItemCanSeekFromSystemPanel() = runBlocking {
         fixture { vm, repo, server, _, p ->
             com.eddyizm.tempus.util.Preferences.setDownloadWifiOnly(false)

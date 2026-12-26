@@ -66,7 +66,7 @@ import java.util.UUID
                     Text(actual.status, color = MaterialTheme.colorScheme.primary)
                     if (current != null) {
                         Text("当前歌曲：${current.title}", style = MaterialTheme.typography.bodySmall)
-                        Text("${actual.resolved.preset.label} · ${actual.resolved.reason}", style = MaterialTheme.typography.bodySmall)
+                        Text((if (settings.enabled && comparing != compareToken) "" else "开启后将使用 · ") + "${actual.resolved.preset.label} · ${actual.resolved.reason}", style = MaterialTheme.typography.bodySmall)
                     }
                     HorizontalDivider()
                     Text("编辑输出偏好", style = MaterialTheme.typography.titleMedium)

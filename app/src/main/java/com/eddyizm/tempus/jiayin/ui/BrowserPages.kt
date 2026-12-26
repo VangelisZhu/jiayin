@@ -1,3 +1,4 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package com.eddyizm.tempus.jiayin.ui
 
 import androidx.activity.compose.BackHandler
@@ -81,15 +82,20 @@ import kotlinx.coroutines.withContext
             ChoiceFilter("地区：", region, DirectoryRegions.choices) { region = it }
             if (currentLocation.isNotBlank() && currentLocation != DirectoryRegions.MISSING) IconAction(R.drawable.ic_more_vert, "设置此目录地区") { classify = true }
         }
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        val pathScroll = rememberScrollState()
+        LaunchedEffect(currentLocation, pathScroll.maxValue) { pathScroll.scrollTo(pathScroll.maxValue) }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (currentLocation.isNotEmpty()) IconAction(R.drawable.ic_arrow_back, "上一级目录") { setLocation(folder?.parent.orEmpty()) }
+            Row(Modifier.weight(1f).horizontalScroll(pathScroll).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton({ setLocation("") }) { Text("音乐文件夹", fontSize = 12.sp) }
             if (currentLocation == DirectoryRegions.MISSING) Text(" › 未提供路径", fontSize = 12.sp)
             else currentLocation.split('/').filter { it.isNotBlank() }.forEachIndexed { i, part ->
                 Text("›", fontSize = 12.sp); TextButton({ setLocation(currentLocation.split('/').take(i + 1).joinToString("/")) }) { Text(part, fontSize = 12.sp) }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("${filtered.orEmpty().sumOf { it.entries.size }} 个文件夹 · ${allSongs.size} 首歌曲", Modifier.weight(1f), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        FlowRow(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("${filtered.orEmpty().sumOf { it.entries.size }} 个文件夹 · ${allSongs.size} 首歌曲", Modifier.padding(vertical = 14.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             TextButton({ vm.start(allSongs, source = "包含子目录：${folder?.name ?: "全部目录"}") }) { Text("包含子目录播放", fontSize = 11.sp) }
         }
     }, content = {

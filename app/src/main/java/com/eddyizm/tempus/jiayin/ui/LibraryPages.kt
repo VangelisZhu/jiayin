@@ -32,7 +32,15 @@ import sh.calvin.reorderable.*
 @Composable fun LibraryPage(ui: HomeState, vm: JiayinViewModel, collection: (MusicList) -> Unit, menu: (Track) -> Unit, search: (SearchScope) -> Unit = {}, returnSearchPath: String? = null, returnSearch: () -> Unit = {}) {
     val scopedRepo = vm.repo
     var category by rememberSaveable { mutableStateOf(scopedRepo.settings.getString("${scopedRepo.account}.browse-library-category", "专辑") ?: "专辑") }
-    var sort by rememberSaveable { mutableStateOf("名称") }
+    val orderKey = scopedRepo.account + ".sort." + category
+    val sortOptions = when (category) {
+        "专辑" -> listOf("专辑名", "发行日期")
+        "歌单" -> listOf("原顺序", "名称", "曲目数")
+        else -> listOf("名称", "最近加入")
+    }
+    var sort by remember(orderKey) { mutableStateOf(scopedRepo.settings.getString(orderKey, null)?.takeIf { it in sortOptions } ?: sortOptions.first()) }
+    var sortMenu by remember(category) { mutableStateOf(false) }
+    var offlineOnly by rememberSaveable { mutableStateOf(false) }
     var foldRecordings by rememberSaveable { mutableStateOf(false) }
     var folder by rememberSaveable { mutableStateOf(scopedRepo.settings.getString("${scopedRepo.account}.browse-folder", "").orEmpty()) }
     val request by vm.folderRequest.collectAsState()
@@ -41,8 +49,27 @@ import sh.calvin.reorderable.*
     LaunchedEffect(category, folder) { scopedRepo.settings.edit().putString("${scopedRepo.account}.browse-library-category", category).putString("${scopedRepo.account}.browse-folder", folder).apply() }
     var contextualScope by remember { mutableStateOf(SearchScope()) }
     val scope = when (category) { "歌手", "文件夹" -> contextualScope; "歌曲" -> SearchScope(SearchKind.SONGS); "专辑" -> SearchScope(SearchKind.ALBUMS); else -> SearchScope(SearchKind.PLAYLISTS) }
-    val tracks = ui.library.tracks
-    val sorted = remember(tracks, sort) { if (sort == "最近加入") tracks.sortedByDescending { it.created } else tracks.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title }) }
+    val tracks = remember(ui.library.tracks, ui.availableIds, offlineOnly) {
+        if (offlineOnly) ui.library.tracks.filter { it.id in ui.availableIds } else ui.library.tracks
+    }
+    val sorted = remember(tracks, category, sort) {
+        if (category != "歌曲") tracks else if (sort == "最近加入") tracks.sortedByDescending { it.created } else tracks.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
+    }
+    val albums = remember(tracks, category, sort) {
+        if (category != "专辑") emptyList() else tracks.groupBy(::albumKey).values.sortedWith(
+            compareByDescending<List<Track>> { if (sort == "发行日期") it.maxOf { song -> song.releaseDate } else 0 }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.first().album })
+    }
+    val playlists = remember(ui.library.playlists, ui.availableIds, offlineOnly, sort) {
+        val rows = ui.library.playlists.filter { !offlineOnly || it.tracks.any(ui.availableIds::contains) }
+        when (sort) {
+            "名称" -> rows.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            "曲目数" -> rows.sortedByDescending { row -> if (offlineOnly) row.tracks.count(ui.availableIds::contains) else row.tracks.size }
+            else -> rows
+        }
+    }
+    val groups = remember(sorted, category, foldRecordings) { if (category == "歌曲" && foldRecordings) recordingGroups(sorted) else emptyList() }
+    val displayed = remember(sorted, groups) { if (groups.isNotEmpty()) groups.map { it.first() } else sorted }
     val categoryStates = rememberSaveableStateHolder()
     var options by remember { mutableStateOf(false) }
     AdaptiveBrowserPage(header = {
@@ -54,8 +81,25 @@ import sh.calvin.reorderable.*
         }
         LibraryCategoryTabs(category) { category = it }
         if (category !in listOf("歌手", "文件夹")) Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("${tracks.size} 首歌曲", Modifier.weight(1f), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            TextButton({ sort = if (sort == "名称") "最近加入" else "名称" }) { AppIcon(R.drawable.ic_sort_list, "排序"); Text(sort, fontSize = 12.sp) }
+            val count = when (category) {
+                "专辑" -> albums.size.toString() + " 张专辑"
+                "歌单" -> playlists.size.toString() + " 个歌单"
+                else -> displayed.size.toString() + if (foldRecordings) " 组歌曲" else " 首歌曲"
+            }
+            Text(count, Modifier.weight(1f), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FilterChip(offlineOnly, { offlineOnly = !offlineOnly }, label = { Text("仅看已下载", fontSize = 11.sp) })
+            Box {
+                TextButton({ sortMenu = true }) { AppIcon(R.drawable.ic_sort_list, "排序"); Text(sort, fontSize = 12.sp) }
+                DropdownMenu(sortMenu, { sortMenu = false }) {
+                    sortOptions.forEach { order ->
+                        DropdownMenuItem(text = { Text(order) }, onClick = {
+                            sort = order
+                            scopedRepo.settings.edit().putString(orderKey, order).apply()
+                            sortMenu = false
+                        })
+                    }
+                }
+            }
         }
     }, content = {
         categoryStates.SaveableStateProvider(category) { when (category) {
@@ -63,8 +107,6 @@ import sh.calvin.reorderable.*
             "文件夹" -> FolderBrowser(ui, vm, menu, search, folder, { folder = it }, returnSearchPath, returnSearch, { contextualScope = it })
             "歌曲" -> {
                 val scroll = rememberLazyListState()
-                val groups = remember(sorted) { recordingGroups(sorted) }
-                val displayed = remember(sorted, foldRecordings) { if (foldRecordings) groups.map { it.first() } else sorted }
                 val versions = remember(groups) { groups.filter { it.size > 1 }.associateBy { it.first().id } }
                 LazyColumn(state = scroll) {
                     item { FlowRow(Modifier.padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -79,7 +121,6 @@ import sh.calvin.reorderable.*
                 }
             }
             "专辑" -> {
-                val albums = remember(sorted) { sorted.groupBy(::albumKey).values.toList() }
                 val scroll = rememberLazyGridState()
                 LazyVerticalGrid(GridCells.Adaptive(LocalPhoneLayout.current.albumMinimum), state = scroll, contentPadding = PaddingValues(LocalPhoneLayout.current.gutter), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
                     items(albums, key = { albumKey(it.first()) }) { album ->
@@ -93,8 +134,8 @@ import sh.calvin.reorderable.*
                 }
             }
             else -> LazyColumn {
-                items(ui.library.playlists, key = { it.id }) { p -> ListItem(headlineContent = { Text(p.name) }, supportingContent = { Text("${p.tracks.size} 首${if (p.pending) " · 待同步" else ""}") }, leadingContent = { PlaylistCover(p, tracks, Modifier.size(64.dp)) }, modifier = Modifier.clickable { collection(p) }) }
-                if (ui.library.playlists.isEmpty()) item { EmptyState("还没有歌单", "从歌曲菜单加入歌单。") }
+                items(playlists, key = { it.id }) { p -> ListItem(headlineContent = { Text(p.name) }, supportingContent = { Text((if (offlineOnly) p.tracks.count(ui.availableIds::contains) else p.tracks.size).toString() + " 首${if (p.pending) " · 待同步" else ""}") }, leadingContent = { PlaylistCover(p, tracks, Modifier.size(64.dp)) }, modifier = Modifier.clickable { collection(p) }) }
+                if (playlists.isEmpty()) item { EmptyState(if (offlineOnly) "没有包含已下载歌曲的歌单" else "还没有歌单", "从歌曲菜单加入歌单。") }
             }
         } }
     })
@@ -156,8 +197,15 @@ import sh.calvin.reorderable.*
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable fun CollectionPage(list: MusicList, ui: HomeState, vm: JiayinViewModel, back: () -> Unit, menu: (Track) -> Unit, rename: () -> Unit, update: (MusicList) -> Unit, correct: (List<Track>) -> Unit = {}) {
     val byId = remember(ui.library.tracks) { ui.library.tracks.associateBy { it.id } }
-    val tracks = list.tracks.mapNotNull { byId[it] }
-    val entries = remember(list.tracks, byId) { list.tracks.mapIndexedNotNull { index, id -> byId[id]?.let { index to it } } }
+    var offlineOnly by rememberSaveable(list.id) { mutableStateOf(false) }
+    val entries = remember(list.tracks, byId, offlineOnly, ui.availableIds) {
+        list.tracks.mapIndexedNotNull { index, id -> byId[id]?.takeIf { !offlineOnly || id in ui.availableIds }?.let { index to it } }
+    }
+    val tracks = remember(entries) { entries.map { it.second } }
+    val rowKeys = remember(list.tracks) {
+        val seen = mutableMapOf<String, Int>()
+        list.tracks.map { id -> val n = seen.getOrDefault(id, 0); seen[id] = n + 1; "$id#$n" }
+    }
     val editable = ui.library.playlists.any { it.id == list.id } && !list.readOnly
     var removal by remember(list.id) { mutableStateOf<Pair<PlaylistEntryRef, Track>?>(null) }
     var removing by remember(list.id) { mutableStateOf(false) }
@@ -210,8 +258,21 @@ import sh.calvin.reorderable.*
                             CatalogDate.label(first.releaseDate)).filter { it.isNotBlank() }.joinToString(" · "))
                         Text(tracks.flatMap { it.genreNames() }.distinct().joinToString(" / "), style = MaterialTheme.typography.bodySmall)
                     }
-                    PlaylistCover(list, ui.library.tracks, Modifier.size(172.dp)); Text(list.name, Modifier.padding(top = 20.dp), fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
-                    Text("${list.tracks.size} 首${if (list.pending) " · 本地已保存，等待同步" else ""}", Modifier.padding(top = 10.dp, bottom = 22.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val tight = LocalPhoneLayout.current.height < 730.dp || LocalPhoneLayout.current.largeText
+                    val countLabel = list.tracks.size.toString() + " 首" + if (list.pending) " · 本地已保存，等待同步" else ""
+                    if (tight) {
+                        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            PlaylistCover(list, ui.library.tracks, Modifier.size(72.dp))
+                            Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                                Text(list.name, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                                Text(countLabel, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    } else {
+                        PlaylistCover(list, ui.library.tracks, Modifier.size(172.dp))
+                        Text(list.name, Modifier.padding(top = 20.dp), fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
+                        Text(countLabel, Modifier.padding(top = 10.dp, bottom = 22.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     list.syncError?.let { problem ->
                         Text(problem, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                         Row {
@@ -221,10 +282,14 @@ import sh.calvin.reorderable.*
                     }
                     ActionPair(first = { m -> Button({ vm.start(tracks, source = list.name) }, m.heightIn(min = 48.dp)) { AppIcon(R.drawable.ic_play, "播放全部"); Spacer(Modifier.width(6.dp)); Text("播放全部") } },
                         second = { m -> OutlinedButton({ vm.start(tracks, true, list.name) }, m.heightIn(min = 48.dp)) { AppIcon(R.drawable.ic_shuffle, "随机播放"); Spacer(Modifier.width(6.dp)); Text("随机播放") } })
-                    TextButton({ vm.download(tracks, list.takeIf { editable }) }) { AppIcon(R.drawable.ic_download, "下载"); Text("下载此歌单") }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(offlineOnly, { offlineOnly = !offlineOnly }, label = { Text("仅看已下载") })
+                        if (!offlineOnly) TextButton({ vm.download(tracks, list.takeIf { editable }) }) { AppIcon(R.drawable.ic_download, "下载"); Text("下载此歌单") }
+                        else Text(tracks.size.toString() + " 首可离线播放", Modifier.padding(vertical = 12.dp))
+                    }
                 }
             }
-            itemsIndexed(entries, key = { _, entry -> "${entry.second.id}#${list.tracks.take(entry.first).count { it == entry.second.id }}" }) { i, entry ->
+            itemsIndexed(entries, key = { _, entry -> rowKeys[entry.first] }) { i, entry ->
                 val (rawIndex, t) = entry
                 if (list.id.startsWith("album:") && t.disc > 0 && tracks.getOrNull(i - 1)?.disc != t.disc) {
                     Text("DISC ${t.disc}", Modifier.padding(horizontal = 24.dp, vertical = 8.dp), fontWeight = FontWeight.SemiBold)

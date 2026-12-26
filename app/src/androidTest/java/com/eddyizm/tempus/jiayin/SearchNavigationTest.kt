@@ -49,7 +49,7 @@ class SearchNavigationTest {
                 val queue = QueueEngine.create(tracks.map { it.id }, "UI 检查", false, tracks.associateBy { it.id })
                 ins.runOnMainSync { PlaybackHub.mutable.value = PlaybackState(queue, tracks[0], ready = true) }
                 SystemClock.sleep(3500)
-                click("搜索"); node("搜索全部曲库"); assertFalse(nodes().any { it.isEditable }); shot("01-search-browser")
+                click("搜索曲库"); node("搜索关键词"); click("取消"); node("曲库"); click("搜索"); node("搜索全部曲库"); assertFalse(nodes().any { it.isEditable }); shot("01-search-browser")
                 click("曲库"); node("搜索当前曲库分类"); click("歌手"); node("字母快速定位")
                 val rail = rect(node("字母快速定位"))
                 dragRail(rail, 2, 11); node("林间乐队")
@@ -63,7 +63,10 @@ class SearchNavigationTest {
                 await("software keyboard visible") { ins.runOnMainSync { inset = androidx.core.view.ViewCompat.getRootWindowInsets(scenarioActivity!!.window.decorView)?.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime())?.bottom ?: 0 }; inset > 0 }
                 SystemClock.sleep(400)
                 val mini = rect(node("迷你唱片"))
-                assertTrue("Mini player is below the keyboard: $mini, inset=$inset", mini.bottom <= context.resources.displayMetrics.heightPixels - inset + 4)
+                val window = Rect()
+                ins.runOnMainSync { scenarioActivity!!.window.decorView.getWindowVisibleDisplayFrame(window) }
+                assertTrue("Mini player is below the keyboard: $mini, visible=$window", mini.bottom <= window.bottom + 4)
+                node("江南")
                 shot("03-search-keyboard")
                 click("返回搜索来源"); assertTrue("Back should hide keyboard before leaving search", vm.search.value.active)
                 click("江南")
@@ -74,8 +77,12 @@ class SearchNavigationTest {
                 assertEquals(before.current?.key, PlaybackHub.state.value.queue.current?.key)
                 assertTrue(repo.dao.list(repo.account, "command").isEmpty())
                 assertTrue(repo.list("search-history", SearchHistory::class.java).any { it.query == "江南" })
-                click("文件夹"); click("music"); click("华语"); reveal("陈屿"); shot("05-folder-hierarchy")
-                click("平铺"); reveal("Best"); shot("06-folder-flat")
+                click("文件夹"); click("music"); click("华语"); node("字母"); click("字母"); node("选择字母")
+                val choice = nodes().last { it.isVisibleToUser && it.text?.toString() == "C" }
+                val hit = rect(choice)
+                touch(hit.centerX().toFloat(), hit.centerY().toFloat())
+                node("陈屿"); shot("05-folder-hierarchy")
+                click("平铺"); node("字母"); click("字母"); node("选择字母"); click("B"); node("Best"); shot("06-folder-flat")
                 click("层级"); click("设置此目录地区"); click("欧美")
                 await("directory rule") { vm.state.value.index.regions["nav-1-1"] == "欧美" }
                 click("设置此目录地区"); click("清除设置，使用自动识别")
@@ -87,11 +94,11 @@ class SearchNavigationTest {
                 shot("07-folder-search"); click("返回搜索来源")
                 click("查看全部 6")
                 swipeResults()
-                val searchAnchor = nodes().first { it.isVisibleToUser && it.contentDescription?.startsWith("搜索结果：FOLDERS:") == true }.contentDescription.toString()
+                val searchAnchor = nodes().first { it.isVisibleToUser && it.contentDescription?.startsWith("搜索结果：文件夹，") == true }.contentDescription.toString()
                 click(searchAnchor); await("folder opened") { !vm.search.value.active }; node("当前目录歌曲 · 2 首")
                 back(); await("folder search restored") { vm.search.value.active && vm.search.value.query == "Best" }
                 SystemClock.sleep(600)
-                assertEquals(searchAnchor, nodes().first { it.isVisibleToUser && it.contentDescription?.startsWith("搜索结果：FOLDERS:") == true }.contentDescription.toString())
+                assertEquals(searchAnchor, nodes().first { it.isVisibleToUser && it.contentDescription?.startsWith("搜索结果：文件夹，") == true }.contentDescription.toString())
                 click("取消"); node(folderAnchor)
                 assertEquals("music/华语", repo.settings.getString("${repo.account}.browse-folder", null))
                 click("搜索当前曲库分类"); setQuery("obsolete"); setQuery("晚风")
@@ -99,8 +106,12 @@ class SearchNavigationTest {
                 click("${vm.search.value.scope.label} ▾"); click("切换到全部曲库")
                 await("global scope") { vm.search.value.scope == SearchScope() }
                 assertEquals(0, server.downloads.get()); assertTrue(repo.dao.list(repo.account, "command").isEmpty())
-                click("迷你唱片"); node("收起播放器"); click(tracks[0].artist); node("搜索歌手作品")
-                back(); await("player artist returns to search") { vm.search.value.active && vm.search.value.query == "晚风" }
+                click("迷你唱片"); node("收起播放器"); click("歌曲信息"); node("演唱者")
+                val performer = nodes().filter { it.isVisibleToUser && it.text?.toString() == tracks[0].artist }.maxBy { rect(it).bottom }
+                val artistBounds = rect(performer)
+                touch(artistBounds.centerX().toFloat(), artistBounds.centerY().toFloat())
+                node("搜索歌手作品")
+                back(); node("收起播放器"); click("收起播放器"); await("player artist returns to search") { vm.search.value.active && vm.search.value.query == "晚风" }
                 click("取消")
                 for (number in 0..24) {
                     var job: Job? = null; ins.runOnMainSync { job = vm.rememberSearch("history-$number") }; job!!.join()
@@ -145,7 +156,12 @@ class SearchNavigationTest {
     private fun click(label: String) {
         var bounds = rect(node(label))
         // IME and modal transitions can move the mini player after semantics first appear.
-        repeat(6) { SystemClock.sleep(100); val latest = rect(node(label)); if (latest == bounds) return@repeat; bounds = latest }
+        for (attempt in 1..6) {
+            SystemClock.sleep(120)
+            val latest = rect(node(label))
+            if (latest == bounds && attempt >= 2) break
+            bounds = latest
+        }
         touch(bounds.centerX().toFloat(), bounds.centerY().toFloat()); SystemClock.sleep(350)
     }
     private fun touch(x: Float,y: Float) { val at=SystemClock.uptimeMillis(); listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP).forEach { action -> val e=MotionEvent.obtain(at,SystemClock.uptimeMillis(),action,x,y,0); e.source=InputDevice.SOURCE_TOUCHSCREEN; ui.injectInputEvent(e,true); e.recycle(); SystemClock.sleep(60) } }

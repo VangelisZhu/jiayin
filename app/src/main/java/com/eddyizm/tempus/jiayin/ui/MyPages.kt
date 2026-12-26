@@ -29,6 +29,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal fun com.eddyizm.tempus.jiayin.DownloadInfo.label(waiting: Boolean) = when (state) {
+    Download.STATE_COMPLETED -> "已下载"
+    Download.STATE_STOPPED -> "继续下载"
+    Download.STATE_DOWNLOADING -> progress.toInt().toString() + "%"
+    Download.STATE_FAILED -> "重试下载"
+    Download.STATE_REMOVING -> "移除中"
+    else -> if (waiting) "等待网络" else "排队中"
+}
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal fun com.eddyizm.tempus.jiayin.DownloadInfo.interactive() =
+    state in listOf(Download.STATE_FAILED, Download.STATE_STOPPED, Download.STATE_DOWNLOADING, Download.STATE_QUEUED)
+
 @Composable fun MyPage(ui: HomeState, vm: JiayinViewModel, collection: (MusicList) -> Unit, route: (String) -> Unit, newPlaylist: () -> Unit) {
     LazyColumn {
         item { PageTitle("我的", "留住每一次喜欢") { IconAction(R.drawable.ic_settings, "设置") { route("settings") } } }
@@ -39,19 +51,23 @@ import kotlinx.coroutines.withContext
             }
         }
         item { SheetActionPadded("我喜欢 · ${ui.library.tracks.count { it.starred }} 首", R.drawable.ic_favorite) { collection(MusicList("favorites", "我喜欢", ui.library.tracks.filter { it.starred }.map { it.id })) } }
-        item { SectionTitle("收藏的歌手") }
+        if (ui.artists.values.any { it.starred }) item { SectionTitle("收藏的歌手") }
         items(ui.artists.values.filter { it.starred }.sortedBy { it.name }, key = { it.id }) { p ->
             val tracks = ui.index.artists.find { it.id == p.id }?.tracks.orEmpty()
             ListItem(headlineContent = { Text(p.name) }, supportingContent = { Text("${tracks.size} 首") }, modifier = Modifier.clickable { collection(MusicList("artist:${p.id}", p.name, tracks.map { it.id }, tracks.firstOrNull()?.cover.orEmpty())) })
         }
         item { SheetActionPadded("最近听过", R.drawable.ic_timer) { route("history") } }
         item { SheetActionPadded("下载与离线", R.drawable.ic_download) { route("downloads") } }
-        item { SheetActionPadded("曲库整理 · 我的申请", R.drawable.ic_settings) { route("corrections") } }
-        item { SheetActionPadded("作品归属 · 个人整理与申请", R.drawable.ic_sort_list) { route("ownership") } }
         item { SectionTitle("我的歌单", "新建", newPlaylist) }
         items(ui.library.playlists, key = { it.id }) { p -> ListItem(headlineContent = { Text(p.name) }, supportingContent = { Text("${p.tracks.size} 首${if (p.pending) " · 等待同步" else ""}") }, leadingContent = { PlaylistCover(p, ui.library.tracks, Modifier.size(58.dp)) }, modifier = Modifier.clickable { collection(p) }) }
-        item { HorizontalDivider(Modifier.padding(horizontal = 24.dp, vertical = 18.dp)); Text(ui.connection, Modifier.padding(horizontal = 24.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant); SheetActionPadded("连接测试${if (ui.pending > 0) " · ${ui.pending} 项待同步" else ""}", R.drawable.ic_refresh) { vm.test() } }
-        item { Text("家音 1.0 · 基于 Tempus / GPL-3.0", Modifier.padding(24.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        item { SheetActionPadded("曲库整理 · 我的申请", R.drawable.ic_settings) { route("corrections") } }
+        item { SheetActionPadded("作品归属 · 个人整理与申请", R.drawable.ic_sort_list) { route("ownership") } }
+        item {
+            HorizontalDivider(Modifier.padding(horizontal = 24.dp, vertical = 18.dp))
+            Text(ui.connection, Modifier.padding(horizontal = 24.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            SheetActionPadded("连接测试", R.drawable.ic_refresh) { vm.test() }
+            if (ui.pending > 0) SheetActionPadded("待同步 · " + ui.pending + " 项", R.drawable.ic_settings) { route("settings") }
+        }
     }
 }
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -81,9 +97,6 @@ import kotlinx.coroutines.withContext
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { storedKey = !settingsRepo.vault.get("${settingsRepo.account}.deepl").isNullOrBlank(); cacheSize = DownloadUtil.getStreamingCacheSize(context) } }
     LazyColumn {
         item { PageTitle("设置", back = back) }
-        item { ListItem(headlineContent = { Text("音乐服务器 · 切换与退出") }, supportingContent = { Text("${settingsRepo.profiles.find(settingsRepo.account)?.name.orEmpty()} · ${settingsRepo.user}\n${ui.connection}", fontSize = 12.sp) }, modifier = Modifier.clickable(onClick = servers)) }
-        item { ListItem(headlineContent = { Text("NAS 曲库管理 · 共享分类") }, supportingContent = { Text(if (managerUrl.isBlank()) "可选连接；普通 OpenSubsonic 播放不需要" else "已配置 · 只读取当前账户的已核对分类") }, modifier = Modifier.clickable { manager = true }) }
-        item { ListItem(headlineContent = { Text("资料纠正 · 账户权限与申请") }, supportingContent = { Text("连接配套后台，按当前音乐账户授权") }, modifier = Modifier.clickable { correctionManager = true }) }
         item { SectionTitle("播放与恢复") }
         item { ListItem(headlineContent = { Text("音效与耳机") }, supportingContent = { Text("自动音色、固定预设、自然耐听与轻度沉浸") }, modifier = Modifier.clickable { audioEffects = true }) }
         item { SettingToggle("被视频打断后自动恢复", "默认关闭。仅恢复被声音打断的音乐，不覆盖主动暂停或耳机断开。", "auto-resume", false, vm) }
@@ -99,8 +112,9 @@ import kotlinx.coroutines.withContext
         item { ListItem(headlineContent = { Text("音质") }, supportingContent = { Text("Wi-Fi：原始音质 · 移动网络：${App.getInstance().preferences.getString("max_bitrate_mobile", "256")} kbps") }, modifier = Modifier.clickable { showBitrate = true }) }
         item {
             var wifiOnly by remember { mutableStateOf(App.getInstance().preferences.getBoolean("download_wifi_only", true)) }
-            ListItem(headlineContent = { Text("批量下载仅 Wi-Fi") }, supportingContent = { Text("关闭后允许使用移动网络下载。") }, trailingContent = { Switch(wifiOnly, { value -> wifiOnly = value; App.getInstance().preferences.edit().putBoolean("download_wifi_only", value).apply(); DownloadUtil.getDownloadManager(context).requirements = Requirements(if (value) Requirements.NETWORK_UNMETERED else Requirements.NETWORK) }) })
+            ListItem(headlineContent = { Text("仅在非计费网络下载") }, supportingContent = { Text("通常为 Wi-Fi，关闭后允许使用计费网络。") }, trailingContent = { Switch(wifiOnly, { value -> wifiOnly = value; App.getInstance().preferences.edit().putBoolean("download_wifi_only", value).apply(); DownloadUtil.getDownloadManager(context).requirements = Requirements(if (value) Requirements.NETWORK_UNMETERED else Requirements.NETWORK) }) })
         }
+        item { SettingToggle("移动网络预加载", "提前缓冲下一首，关闭可节省流量。", "mobile-preload", true, vm) }
         item { ListItem(headlineContent = { Text("播放缓存 · 2 GB 上限") }, supportingContent = { Text("已用 ${cacheSize / 1024 / 1024} MB；明确下载的音乐单独保留。") }, trailingContent = { TextButton({ scope.launch { withContext(Dispatchers.IO) { val cache = DownloadUtil.getStreamingCacheForPreload(context); cache.keys.toList().forEach { cache.removeResource(it) } }; cacheSize = 0; vm.message("播放缓存已清空") } }, enabled = !playback.playing) { Text("清空") } }) }
         item { SectionTitle("双语歌词 / DeepL") }
         item { SettingToggle("乱码歌词自动联网修复", "开启后，仅发现乱码时向 LRCLIB 发送歌名与歌手。关闭后仍可手动匹配；不改动服务器歌词。", "auto-repair-lyrics", false, vm) }
@@ -112,6 +126,9 @@ import kotlinx.coroutines.withContext
             TextButton({ settingsRepo.vault.remove("${settingsRepo.account}.deepl"); storedKey = false; apiKey = "" }) { Text("移除") }
         } }
         item { SectionTitle("连接与数据") }
+        item { ListItem(headlineContent = { Text("音乐服务器 · 切换与退出") }, supportingContent = { Text("${settingsRepo.profiles.find(settingsRepo.account)?.name.orEmpty()} · ${settingsRepo.user}\n${ui.connection}", fontSize = 12.sp) }, modifier = Modifier.clickable(onClick = servers)) }
+        item { ListItem(headlineContent = { Text("NAS 曲库管理 · 共享分类") }, supportingContent = { Text(if (managerUrl.isBlank()) "可选连接；普通 OpenSubsonic 播放不需要" else "已配置 · 只读取当前账户的已核对分类") }, modifier = Modifier.clickable { manager = true }) }
+        item { ListItem(headlineContent = { Text("资料纠正 · 账户权限与申请") }, supportingContent = { Text("连接配套后台，按当前音乐账户授权") }, modifier = Modifier.clickable { correctionManager = true }) }
         item { Row(Modifier.padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { OutlinedButton({ vm.test() }) { Text("测试连接") }; OutlinedButton({ vm.sync() }, enabled = !ui.syncing && !settingsRepo.offline) { Text(if (ui.syncing) "正在更新…" else "立即更新曲库") } } }
         item { ListItem(headlineContent = { Text("自动更新曲库") }, supportingContent = { Text(if (syncDays == 0) "仅手动" else "每 $syncDays 天 · 到期后联网打开时更新") }, modifier = Modifier.clickable { syncOptions = true }) }
         item {
@@ -120,7 +137,10 @@ import kotlinx.coroutines.withContext
             val next = last + syncDays * 86_400_000L
             Text("最近成功更新：${if (last > 0) formatter.format(java.util.Date(last)) else "尚未完成"}\n下次自动更新：${when { syncDays == 0 && last > 0 -> "仅手动"; last <= 0 || next <= System.currentTimeMillis() -> "已到期，联网打开后更新"; else -> formatter.format(java.util.Date(next)) }}\n${if (ui.syncing || ui.status.startsWith("更新失败")) ui.status else "仅更新手机曲库索引，不触发 NAS 文件扫描"}", Modifier.padding(horizontal = 24.dp, vertical = 8.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        item { ListItem(headlineContent = { Text("待同步操作") }, supportingContent = { Text("${ui.pending} 项${if (ui.uncertain > 0) "；其中 ${ui.uncertain} 项新建歌单结果待核对" else "；网络恢复后自动重试，也可点同步曲库。"}") }, trailingContent = { if (ui.uncertain > 0) TextButton({ retryUncertain = true }) { Text("核对") } }) }
+        items(ui.library.playlists.filter { it.syncError != null || it.pending }) { pending ->
+            ListItem(headlineContent = { Text(pending.name) }, supportingContent = { Text(pending.syncError ?: "歌单已保存到本机，等待同步") })
+        }
+        item { ListItem(headlineContent = { Text("待同步操作") }, supportingContent = { Text("${ui.pending} 项${if (ui.uncertain > 0) "；其中 ${ui.uncertain} 项新建歌单结果待核对" else "；网络恢复后自动重试，也可单独重试。"}") }, trailingContent = { if (ui.uncertain > 0) TextButton({ retryUncertain = true }) { Text("核对") } else if (ui.pending > 0) TextButton({ vm.retryPending() }, enabled = !settingsRepo.offline) { Text("重试") } }) }
         item { TextButton({ clear = true }, Modifier.padding(horizontal = 18.dp)) { Text("清空收听记录与推荐偏好") } }
         item { Text("开源许可：GPL-3.0。家音基于 Tempus v4.30.0；完整源码和第三方许可随安装包提供。", Modifier.padding(24.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
@@ -176,8 +196,8 @@ import kotlinx.coroutines.withContext
         PageTitle("下载与离线", "${downloaded.size} 首已下载 · ${ui.downloads.sumOf { it.bytes } / 1024 / 1024} MB", back)
         FlowRow(Modifier.padding(horizontal = LocalPhoneLayout.current.gutter), horizontalArrangement = Arrangement.spacedBy(12.dp)) { Button({ vm.start(downloaded.mapNotNull { byId[it.trackId] }, source = "已下载") }) { Text("离线播放") }; OutlinedButton({ vm.start(downloaded.mapNotNull { byId[it.trackId] }, true, "下载随机") }) { AppIcon(R.drawable.ic_shuffle, "随机"); Text("随机播放") } }
         FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            TextButton({ vm.pauseAllDownloads(true) }, enabled = ui.downloads.any { it.state != Download.STATE_COMPLETED }) { Text("全部暂停") }
-            TextButton({ vm.pauseAllDownloads(false) }, enabled = ui.downloads.isNotEmpty()) { Text("全部继续") }
+            TextButton({ vm.pauseAllDownloads(true) }, enabled = ui.downloads.any { it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_QUEUED }) { Text("全部暂停") }
+            TextButton({ vm.pauseAllDownloads(false) }, enabled = ui.downloads.any { it.state == Download.STATE_STOPPED }) { Text("全部继续") }
             TextButton({ selecting = !selecting; selected = emptySet() }) { Text(if (selecting) "取消选择" else "批量管理") }
         }
         if (selecting) FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -188,7 +208,7 @@ import kotlinx.coroutines.withContext
         }
     }, content = {
         LazyColumn(Modifier.fillMaxSize()) {
-        item { Text("默认仅 Wi-Fi 下载。已下载音乐和缓存歌词在无网络时仍可使用。", Modifier.padding(24.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        item { Text("已下载音乐和缓存歌词可离线使用。下载网络条件可在设置中修改。", Modifier.padding(24.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (ui.downloads.isEmpty()) item { EmptyState("让音乐陪你离线", "在歌曲菜单或歌单页面点下载。") }
         items(ui.downloads, key = { it.id }) { d ->
             val t = byId[d.trackId]
@@ -199,10 +219,10 @@ import kotlinx.coroutines.withContext
                     Column(Modifier.weight(1f).clickable { if (selecting) selected = if (d.id in selected) selected - d.id else selected + d.id
                         else if (d.state == Download.STATE_COMPLETED && t != null) { val playable = downloaded.mapNotNull { byId[it.trackId] }; vm.start(playable, source = "已下载", index = playable.indexOfFirst { it.id == t.id }) } }.padding(horizontal = 12.dp, vertical = 16.dp)) {
                         Text(t?.title ?: d.id, maxLines = 1, fontSize = 14.sp)
-                        Text(when (d.state) { Download.STATE_COMPLETED -> "已下载 · ${d.bytes / 1024 / 1024} MB"; Download.STATE_DOWNLOADING -> "下载中 ${d.progress.toInt()}%"; Download.STATE_FAILED -> "下载失败，点重试"; Download.STATE_STOPPED -> "已暂停"; Download.STATE_REMOVING -> "正在移除"; else -> "等待网络 / 排队中" }, Modifier.padding(top = 5.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(when (d.state) { Download.STATE_COMPLETED -> "已下载 · ${d.bytes / 1024 / 1024} MB"; Download.STATE_DOWNLOADING -> "下载中 ${d.progress.toInt()}%"; Download.STATE_FAILED -> "下载失败，点重试"; Download.STATE_STOPPED -> "已暂停"; Download.STATE_REMOVING -> "正在移除"; else -> if (ui.waitingNetwork) "等待符合条件的网络" else "排队中" }, Modifier.padding(top = 5.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (d.state == Download.STATE_FAILED) TextButton({ if (t != null) vm.download(listOf(t)) }) { Text("重试") }
-                    else if (d.state != Download.STATE_COMPLETED) IconAction(if (d.state == Download.STATE_STOPPED) R.drawable.ic_play else R.drawable.ic_pause, "暂停或继续下载") { vm.pauseDownload(d.id, d.state != Download.STATE_STOPPED) }
+                    else if (d.interactive()) IconAction(if (d.state == Download.STATE_STOPPED) R.drawable.ic_play else R.drawable.ic_pause, "暂停或继续下载") { vm.pauseDownload(d.id, d.state != Download.STATE_STOPPED) }
                     IconAction(R.drawable.ic_close, "取消或删除下载") { remove = setOf(d.id) }
                 }
                 if (d.state == Download.STATE_DOWNLOADING) LinearProgressIndicator(progress = { d.progress / 100f }, modifier = Modifier.fillMaxWidth().padding(start = 84.dp, end = 24.dp))

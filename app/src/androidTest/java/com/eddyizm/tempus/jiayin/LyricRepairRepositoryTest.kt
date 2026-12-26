@@ -22,6 +22,41 @@ class LyricRepairRepositoryTest {
     private val match = LyricMatch(7, track.title, track.artist, track.album, 200, "[00:01.00]海へ続く道", null)
     @Before fun isolateAccount() { oldAccount = repo.settings.getString("account", null); oldAuto = if (repo.settings.contains("auto-repair-lyrics")) repo.settings.getBoolean("auto-repair-lyrics", true) else null; repo.settings.edit().putString("account", "lyric-test-${UUID.randomUUID()}").putBoolean("auto-repair-lyrics", true).commit() }
     @After fun restoreAccount() { repo.settings.edit().putString("account", oldAccount).apply { oldAuto?.let { putBoolean("auto-repair-lyrics", it) } ?: remove("auto-repair-lyrics") }.commit() }
+    @Test fun correctionCannotMoveToNewSongOrOverwriteReplacedLyrics() = runBlocking {
+        val a = Lyrics("first", listOf(LyricLine(1000L, "test")))
+        val b = a.copy(songId = "second")
+        val lyrics = LyricsRepository(repo)
+        lyrics.save(a)
+        lyrics.save(b)
+        lyrics.correct(a, 0, "修改")
+        assertEquals("修改", repo.get("lyrics", a.songId, Lyrics::class.java)?.lines?.single()?.translation)
+        assertEquals(b, repo.get("lyrics", b.songId, Lyrics::class.java))
+        assertTrue(runCatching { lyrics.correct(a, 0, "旧草稿") }.isFailure)
+        lyrics.save(b.copy(lines = listOf(LyricLine(2000L, "new"))))
+        assertTrue(runCatching { lyrics.correct(b, 0, "过期") }.isFailure)
+    }
+
+    @Test fun explicitNasReloadKeepsSelectionUntilValidReplacementArrives() = runBlocking {
+        var reply = broken
+        val repository = LyricsRepository(repo, LyricSearch { error("unexpected") }, { reply })
+        val manual = repository.select(track, match).copy(offsetMs = 500)
+        repository.save(manual)
+        assertTrue(runCatching { repository.load(track, preferNas = true) }.isFailure)
+        assertEquals(manual, repository.load(track))
+        reply = valid
+        assertEquals(valid.copy(offsetMs = 500), repository.load(track, preferNas = true))
+        assertNull(repo.dao.get(repo.account, "lyrics-override", track.id))
+    }
+    @Test fun serverRevisionRechecksStaleAutomaticMatchAndPreservesOffset() = runBlocking {
+        val repoLyrics = LyricsRepository(repo, LyricSearch { listOf(match) }, { broken })
+        val previous = repoLyrics.load(track)!!.copy(offsetMs = 750)
+        repoLyrics.save(previous)
+        repo.put("lyrics-processing", track.id, -1)
+        assertEquals(previous, LyricsRepository(repo, nas = { null }).load(track))
+        val current = LyricsRepository(repo, nas = { valid }).load(track)
+        assertEquals(valid.copy(offsetMs = 750), current)
+        assertNull(repo.dao.get(repo.account, "lyrics-override", track.id))
+    }
     @Test fun disablingAutomaticRepairNeverSendsCorruptSongMetadata() = runBlocking {
         repo.settings.edit().putBoolean("auto-repair-lyrics", false).commit()
         var requests = 0

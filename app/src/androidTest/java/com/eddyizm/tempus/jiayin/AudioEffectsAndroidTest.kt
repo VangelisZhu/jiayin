@@ -164,9 +164,6 @@ class AudioEffectsAndroidTest {
                 delay(800)
                 val file = java.io.File(context.getExternalFilesDir(null), "ui-fixture/audio-effects.png"); file.parentFile!!.mkdirs()
                 ins.uiAutomation.takeScreenshot().also { b -> file.outputStream().use { b.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }; b.recycle() }
-                repeat(4) { if (nodes().none { it.text?.toString() == "原声对比" }) {
-                    nodes().firstOrNull { it.isScrollable }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD); delay(350)
-                } }
                 click("原声对比"); await("comparison active") { AudioEffectHub.comparison.value != null }
             } finally { scenario.close(); store.save(SoundOutput.HEADPHONES, AudioEffectSettings(space = SpaceMode.NATURAL)); JiayinMediaService.stopForSwitch(context) }
             assertNull(AudioEffectHub.comparison.value)
@@ -175,12 +172,31 @@ class AudioEffectsAndroidTest {
     private fun nodes(): List<AccessibilityNodeInfo> {
         if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
         val root = ins.uiAutomation.rootInActiveWindow ?: return emptyList(); val all = mutableListOf<AccessibilityNodeInfo>()
-        fun visit(n: AccessibilityNodeInfo) { all += n; repeat(n.childCount) { n.getChild(it)?.let(::visit) } }; visit(root); return all
+        fun visit(n: AccessibilityNodeInfo) { n.refresh(); all += n; repeat(n.childCount) { n.getChild(it)?.let(::visit) } }; visit(root); return all
+    }
+    private fun locate(label: String): AccessibilityNodeInfo {
+        fun find() = nodes().firstOrNull {
+            it.isVisibleToUser && (it.text?.toString() == label || it.contentDescription?.toString() == label) &&
+                !Rect().also(it::getBoundsInScreen).isEmpty
+        }
+        // On compact screens the preset selector can scroll off the top after selecting the character.
+        repeat(18) { attempt ->
+            find()?.let {
+                it.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+                SystemClock.sleep(300)
+                find()?.let { visible -> return visible }
+            }
+            if (attempt >= 2) {
+                val action = if (attempt in 7..13) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                nodes().firstOrNull { it.isVisibleToUser && it.isScrollable }?.performAction(action)
+            }
+            SystemClock.sleep(350)
+        }
+        error("Missing $label")
     }
     private fun click(label: String) {
-        var found: AccessibilityNodeInfo? = null
-        repeat(50) { if (found == null) { found = nodes().firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }; if (found == null) SystemClock.sleep(100) } }
-        val node = checkNotNull(found) { "Missing $label" }; val r = Rect().also(node::getBoundsInScreen); val start = SystemClock.uptimeMillis()
+        val node = locate(label)
+        val r = Rect().also(node::getBoundsInScreen); val start = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) { val e = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, r.centerX().toFloat(), r.centerY().toFloat(), 0); e.source = InputDevice.SOURCE_TOUCHSCREEN; ins.uiAutomation.injectInputEvent(e, true); e.recycle() }; SystemClock.sleep(250)
     }
 }

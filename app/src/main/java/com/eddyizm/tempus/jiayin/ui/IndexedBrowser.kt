@@ -55,14 +55,14 @@ import kotlinx.coroutines.launch
     } }
     val latestJump by rememberUpdatedState(jump)
     Box(modifier.fillMaxWidth()) {
-        LazyColumn(state = state, modifier = Modifier.fillMaxSize().padding(end = 48.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
+        LazyColumn(state = state, modifier = Modifier.fillMaxSize().padding(end = if (sections.size > 1) 48.dp else 0.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
             sections.forEach { section ->
                 stickyHeader(key = "section:${section.label}") { Text(section.label, Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow).padding(horizontal = 24.dp, vertical = 7.dp), fontSize = 13.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold) }
                 items(section.entries, key = key) { row(it) }
             }
             footer()
         }
-        if (sections.isNotEmpty()) {
+        if (sections.size > 1) {
             val allLabels = remember { ('A'..'Z').map { it.toString() } + "#" }
             BoxWithConstraints(Modifier.align(Alignment.CenterEnd).width(48.dp).fillMaxHeight(.95f)) {
             val labels = if (maxHeight < 420.dp) allLabels.filter { it in positions } else allLabels

@@ -8,7 +8,7 @@ data class LyricMatch(val id: Long, val title: String, val artist: String, val a
 
 /** Conservative repair: never infer missing characters, or silently choose another recording. */
 object LyricRepairPolicy {
-    const val PROCESSING_VERSION = 2
+    const val PROCESSING_VERSION = 3
     data class LineHealth(val originalBroken: Boolean, val translationBroken: Boolean)
     data class Inspection(val rows: List<LineHealth>) {
         val originalBroken get() = rows.any { it.originalBroken }

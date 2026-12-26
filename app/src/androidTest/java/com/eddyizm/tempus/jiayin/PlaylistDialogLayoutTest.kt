@@ -20,7 +20,7 @@ import org.junit.runner.RunWith
 class PlaylistDialogLayoutTest {
     private val ins = InstrumentationRegistry.getInstrumentation()
     private fun find(text: String): AccessibilityNodeInfo? {
-        ins.uiAutomation.clearCache(); val queue = ArrayDeque<AccessibilityNodeInfo>()
+        if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache(); val queue = ArrayDeque<AccessibilityNodeInfo>()
         ins.uiAutomation.rootInActiveWindow?.let(queue::add)
         while (queue.isNotEmpty()) { val n = queue.removeFirst(); if (n.text?.toString() == text && n.isVisibleToUser) return n; repeat(n.childCount) { n.getChild(it)?.let(queue::add) } }
         return null

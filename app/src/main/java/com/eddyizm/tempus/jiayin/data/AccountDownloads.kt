@@ -26,12 +26,20 @@ object AccountDownloads {
     @JvmStatic fun enabled() = BuildConfig.APPLICATION_ID.startsWith("org.homemusic.player")
     fun requestId(account: String, song: String) = "jy:$account:$song:original"
     fun logicalUri(account: String, song: String): Uri = Uri.Builder().scheme("jiayin-download").authority(account).appendPath(song).build()
+    private val ownerJson = com.google.gson.Gson()
     private fun registry(context: Context) = context.getSharedPreferences("jiayin-download-owners", Context.MODE_PRIVATE)
-    private fun saveOwner(context: Context, value: OwnedDownload) { check(registry(context).edit().putString(value.requestId, com.google.gson.Gson().toJson(value)).commit()) }
-    fun owner(context: Context, requestId: String) = registry(context).getString(requestId, null)?.let { com.google.gson.Gson().fromJson(it, OwnedDownload::class.java) }
-    private fun owners(context: Context, account: String) = registry(context).all.values.filterIsInstance<String>().map { com.google.gson.Gson().fromJson(it, OwnedDownload::class.java) }.filter { it.account == account }
+    private fun saveOwner(context: Context, value: OwnedDownload) { check(registry(context).edit().putString(value.requestId, ownerJson.toJson(value)).commit()) }
+    fun owner(context: Context, requestId: String) = registry(context).getString(requestId, null)?.let { ownerJson.fromJson(it, OwnedDownload::class.java) }
+    private fun owners(context: Context, account: String) = registry(context).all.values.filterIsInstance<String>().map { ownerJson.fromJson(it, OwnedDownload::class.java) }.filter { it.account == account }
     fun trackId(context: Context, account: String, requestId: String): String? = owner(context, requestId)?.takeIf { it.account == account }?.track
-    fun requestFor(context: Context, account: String, song: String): OwnedDownload? = owners(context, account).firstOrNull { it.track == song }
+    fun requestFor(context: Context, account: String, song: String): OwnedDownload? =
+        owner(context, requestId(account, song))?.takeIf { it.track == song && it.account == account }
+            ?: owner(context, song)?.takeIf { it.track == song && it.account == account } // migrated legacy ID
+    fun completedIds(context: Context, account: String): Set<String> = buildSet {
+        DownloadUtil.getDownloadManager(context).downloadIndex.getDownloads(Download.STATE_COMPLETED).use { cursor ->
+            while (cursor.moveToNext()) trackId(context, account, cursor.download.request.id)?.let { add(it) }
+        }
+    }
     fun downloaded(context: Context, account: String, song: String): Boolean = requestFor(context, account, song)?.let { DownloadUtil.getDownloadManager(context).downloadIndex.getDownload(it.requestId)?.state == Download.STATE_COMPLETED } == true
 
     /** Called BEFORE DownloadManager can schedule persisted work. Idempotent across interrupted upgrades. */

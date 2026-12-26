@@ -5,7 +5,6 @@ package com.eddyizm.tempus.jiayin.playback
 import android.content.Context
 import android.content.SharedPreferences
 import android.media.AudioDeviceInfo
-import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
@@ -40,9 +39,6 @@ class AudioEffectController(private val context: Context, private val repo: Jiay
     private var output = SoundOutput.UNKNOWN
     private var config: AudioEffectConfig? = null
     private var inputChannels = 0
-    private val routing = AudioRouting.OnRoutingChangedListener { source ->
-        if (!closed && source === audioTrack) refresh(song)
-    }
     private val preferences = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key?.startsWith("audio-effects.") == true || key?.startsWith("${repo.account}.audio-song.") == true) refresh(song)
     }
@@ -65,13 +61,13 @@ class AudioEffectController(private val context: Context, private val repo: Jiay
                             .setFlags(attributes.flags).setAllowedCapturePolicy(attributes.allowedCapturePolicy)
                             .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER).build()
                         val track = DefaultAudioSink.AudioTrackProvider.DEFAULT.getAudioTrack(c, attrs, session, context)
-                        handler.post {
-                            if (!closed) {
-                                audioTrack?.let { runCatching { it.removeOnRoutingChangedListener(routing) } }
-                                audioTrack = track
-                                runCatching { track.addOnRoutingChangedListener(routing, handler) }
-                                refresh(song)
-                            }
+                        // Media3 owns and releases this track asynchronously. Android 11 can
+                        // crash in native_disableDeviceCallback if a routing listener is
+                        // detached after release. Sample the actual route on playback events
+                        // and the service's existing 500 ms tick, without retaining a listener.
+                        if (!closed) {
+                            audioTrack = track
+                            handler.post { if (!closed && audioTrack === track) refresh(song) }
                         }
                         return track
                     }
@@ -86,7 +82,9 @@ class AudioEffectController(private val context: Context, private val repo: Jiay
         if (closed || !repo.currentSession()) return
         val songChanged = song?.id != track?.id
         song = track
-        val device = runCatching { audioTrack?.routedDevice }.getOrNull()
+        val device = runCatching {
+            audioTrack?.takeIf { it.state == AudioTrack.STATE_INITIALIZED }?.routedDevice
+        }.getOrNull()
         output = device?.let { outputFor(it.type) } ?: SoundOutput.UNKNOWN
         val s = store.settings(output)
         val resolved = AudioEffectResolver.resolve(s, track?.genreNames().orEmpty(), store.song(repo.account, track?.id))
@@ -116,7 +114,8 @@ class AudioEffectController(private val context: Context, private val repo: Jiay
     fun close() {
         closed = true
         repo.settings.unregisterOnSharedPreferenceChangeListener(preferences)
-        audioTrack?.let { runCatching { it.removeOnRoutingChangedListener(routing) } }; audioTrack = null
+        handler.removeCallbacksAndMessages(null)
+        audioTrack = null
         scope.cancel(); processor.close()
         AudioEffectHub.comparison.value = null; AudioEffectHub.mutable.value = AudioEffectState()
     }

@@ -23,9 +23,11 @@ internal object EditorTouch {
     }
     fun bounds(n: AccessibilityNodeInfo) = Rect().also(n::getBoundsInScreen)
     fun tap(n: AccessibilityNodeInfo) {
+        n.refresh()
         val r = bounds(n); val now = SystemClock.uptimeMillis()
         listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).forEach { action ->
             val event = MotionEvent.obtain(now, SystemClock.uptimeMillis(), action, r.exactCenterX(), r.exactCenterY(), 0)
+            event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
             ins.uiAutomation.injectInputEvent(event, true); event.recycle(); SystemClock.sleep(50)
         }
         SystemClock.sleep(300)

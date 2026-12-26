@@ -132,6 +132,10 @@ class MediaPipelineTest {
                 scenario.onActivity { model = ViewModelProvider(it)[JiayinViewModel::class.java]; model!!.start(server.tracks, source = "7509 首播放全部") }
                 await("7509-entry queue starts", 60000) { PlaybackHub.state.value.playing && PlaybackHub.state.value.queue.entries.size == 7509 }
                 assertEquals(server.tracks[0].id, PlaybackHub.state.value.current?.id)
+                scenario.onActivity { model!!.command("jump") { putInt("index", 7300) } }
+                await("outside prepared window", 15000) { PlaybackHub.state.value.let { it.playing && it.queue.index == 7300 && it.current?.id == server.tracks[7300].id } }
+                scenario.onActivity { model!!.command("next") }
+                await("next keeps absolute index", 15000) { PlaybackHub.state.value.let { it.playing && it.queue.index == 7301 && it.current?.id == server.tracks[7301].id } }
                 assertTrue(server.streams.get() > 0)
             } finally {
                 // Continuous vinyl frames need not reach Instrumentation's idle state.

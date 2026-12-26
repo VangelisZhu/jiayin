@@ -58,6 +58,25 @@ class LibraryIndex private constructor(
     val folderOrder: List<String>, val regions: Map<String, String>, val documents: List<SearchDocument>,
     val ownership: Map<String, ArtistRef> = emptyMap(),
 ) {
+    // Star and playlist edits cannot change folder membership or collation.
+    fun withEdits(library: Library): LibraryIndex? {
+        if (library.tracks.size != tracks.size) return null
+        val changed = mutableMapOf<String, Track>()
+        val previous = tracks.values.iterator()
+        for (track in library.tracks) {
+            val old = previous.next()
+            if (old == track) continue
+            if (old.copy(starred = track.starred) != track) return null
+            changed[track.id] = track
+        }
+        val rows = if (changed.isEmpty()) artists else artists.map { a ->
+            if (a.tracks.none { it.id in changed }) a else a.copy(tracks = a.tracks.map { changed[it.id] ?: it })
+        }
+        val docs = documents.filterNot { it.kind == SearchKind.PLAYLISTS } + library.playlists.map {
+            SearchDocument(it.id, SearchKind.PLAYLISTS, it.name, it.tracks.size.toString() + " 首", it.cover, it.tracks)
+        }
+        return LibraryIndex(if (changed.isEmpty()) tracks else tracks + changed, rows, folders, folderOrder, regions, docs, ownership)
+    }
     private val artistTypes = artists.associate { it.id to it.profile.type }
     fun matchesTrack(id: String, scope: SearchScope): Boolean {
         val t = tracks[id] ?: return false
@@ -134,8 +153,8 @@ class LibraryIndex private constructor(
             val nodes = direct.mapValues { (path, ids) -> FolderNode(path, if (path == DirectoryRegions.MISSING) "未提供路径" else path.substringAfterLast('/').ifBlank { "音乐文件夹" }, path.takeIf { it.isNotBlank() }?.substringBeforeLast('/', ""), children.getValue(path).toList(), ids.toList(), all[path].orEmpty(), if (path == DirectoryRegions.MISSING) "#" else order.section(path.substringAfterLast('/'))) }
             val docs = mutableListOf<SearchDocument>()
             artists.forEach { a -> docs += SearchDocument(a.id, SearchKind.ARTISTS, a.name, "${a.tracks.size} 首 · ${a.region} · ${a.profile.type}", a.tracks.firstOrNull()?.cover.orEmpty(), a.tracks.map { it.id }, artist = a.id, keywords = a.tracks.flatMap { it.aliases.orEmpty() }.distinct().joinToString(" ")) }
-            tracks.values.forEach { t -> docs += SearchDocument(t.id, SearchKind.SONGS, t.title, "${t.artist} · ${t.performers().joinToString(" / ") { it.name }} · ${ArtistOwnership.artists(t, ownership).joinToString(" / ") { it.name }} · ${t.album} · ${t.genreNames().joinToString(" / ")}", t.cover, listOf(t.id), artistKey(t), directories[t.id],
-                listOfNotNull(t.language, t.languageLabel(), t.genreFamilies().joinToString(" "), regions[t.id], t.albumVersion, t.aliases?.joinToString(" "), t.credits?.joinToString(" "), t.sharedCredits?.joinToString(" "),
+            tracks.values.forEach { t -> docs += SearchDocument(t.id, SearchKind.SONGS, t.title, listOf(t.artist, t.album).filter { it.isNotBlank() }.distinct().joinToString(" · "), t.cover, listOf(t.id), artistKey(t), directories[t.id],
+                listOfNotNull(t.performers().joinToString(" ") { it.name }, ArtistOwnership.artists(t, ownership).joinToString(" ") { it.name }, t.genreNames().joinToString(" "), t.language, t.languageLabel(), t.genreFamilies().joinToString(" "), regions[t.id], t.albumVersion, t.aliases?.joinToString(" "), t.credits?.joinToString(" "), t.sharedCredits?.joinToString(" "),
                     t.releaseDate.takeIf { it > 0 }?.let { "${it / 10000} ${it / 100000 * 10}年代" }).joinToString(" ")) }
             tracks.values.groupBy(::albumKey).forEach { (id, songs) -> val t = songs.first(); docs += SearchDocument(id, SearchKind.ALBUMS, t.album.ifBlank { "未命名专辑" }, "${t.albumCredits().joinToString(" / ") { it.name }} · ${t.albumVersion.orEmpty()} · ${songs.size} 首", t.cover, songs.sortedWith(compareBy<Track> { it.disc }.thenBy { it.number }).map { it.id }) }
             library.playlists.forEach { p -> docs += SearchDocument(p.id, SearchKind.PLAYLISTS, p.name, "${p.tracks.size} 首", p.cover, p.tracks) }

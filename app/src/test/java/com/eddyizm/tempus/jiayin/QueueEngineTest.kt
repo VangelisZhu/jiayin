@@ -7,6 +7,22 @@ import org.junit.Test
 import kotlin.random.Random
 
 class QueueEngineTest {
+    @Test fun checkpointsRequireBothOccurrenceAndLogicalIndex() {
+        val q = QueueState(listOf(QueueEntry("a", "same", 0), QueueEntry("b", "same", 1)), index = 1, repeat = 1)
+        assertEquals(13500L, QueueCheckpoint("b", 1, 13500).applyTo(q).positionMs)
+        assertEquals(q, QueueCheckpoint("a", 1, 13500).applyTo(q))
+        assertEquals(q, QueueCheckpoint("b", 0, 13500).applyTo(q))
+        assertEquals("单曲循环", q.modeLabel())
+        assertEquals("随机 · 列表循环", q.copy(shuffled = true, repeat = 2).modeLabel())
+    }
+    @Test fun boundedWindowCoversEveryLogicalIndex() {
+        for (index in 0 until 10000) {
+            val range = PlaybackWindow.around(10000, index)
+            assertTrue(range.includes(index))
+            assertTrue(range.size <= 32 && range.first >= 0 && range.end <= 10000)
+        }
+        assertEquals(0, PlaybackWindow.around(0, 0).size)
+    }
     private val tracks = (0 until 7509).associate { "$it" to Track("$it", "歌曲$it", artist = "歌手${it % 282}") }
     @Test fun fullLibraryHasEveryOccurrenceExactlyOnceAndRoundTrips() {
         val q = QueueEngine.create(tracks.keys.toList(), "全库", true, tracks, random = Random(24))

@@ -54,10 +54,16 @@ val LocalPhoneLayout = staticCompositionLocalOf { PhoneLayout() }
         } else {
             Layout(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), content = {
                 Box(Modifier.fillMaxWidth()) { artwork() }
-                Column(Modifier.fillMaxWidth()) { controls() }
+                Column(Modifier.fillMaxWidth()) {
+                    CompositionLocalProvider(LocalPlayerCompact provides (viewport < 560.dp)) { controls() }
+                }
             }) { measurables, constraints ->
                 val control = measurables[1].measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
-                val minimum = (if (lyrics) 300.dp else 160.dp).roundToPx()
+                val minimum = when {
+                    !lyrics -> 160.dp
+                    viewport < 560.dp && fontScale <= 1.15f -> 250.dp
+                    else -> 300.dp
+                }.roundToPx()
                 val artHeight = (viewport.roundToPx() - control.height).coerceAtLeast(minimum)
                 val art = measurables[0].measure(Constraints.fixed(constraints.maxWidth, artHeight))
                 layout(constraints.maxWidth, art.height + control.height) {

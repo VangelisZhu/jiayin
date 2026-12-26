@@ -139,6 +139,11 @@ class JiayinMediaService : MediaLibraryService() {
     private var heardMs = 0L
     private var heardThisPlay = 0L
     private var lastTick = 0L
+    private var windowStart = 0
+    private var segmentOriginal: MediaItem? = null
+    private var segmentIndex = -1
+    private var windowRevision = 0L
+    private var lastSnapshot: QueueState? = null
     private var offsetMs = 0L
     private var offsetKey: String? = null
     private var sleepUntil = 0L
@@ -166,12 +171,14 @@ class JiayinMediaService : MediaLibraryService() {
         storage = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
         lifecycleEpoch++; val epoch = lifecycleEpoch
         resourcesOpen = true; quiescing = false; sessionReleased = false
+        windowStart = 0; segmentOriginal = null; segmentIndex = -1; lastSnapshot = null
+        pendingSeek = null; seekTask = null
         state = QueueState(); queueLoaded = false; tracks = emptyMap(); cause = PauseCause.RESTORED; error = null; installing = false
         generation++; lastKey = null; offsetKey = null; offsetMs = 0; heardMs = 0; heardThisPlay = 0; lastTick = 0
         sleepUntil = 0; sleepJob = null; retryJob = null; retryCount = 0; goingBack = false; completionKey = null
         favoriteButtonState = null; discoveryJob = null; discoveryAttempt = null; discoveryNotice = null; pendingDiscoveryNext = null
         repo = JiayinRepository.get(this).scoped(); repo.bindUpstream(); active = this
-        RecoveryDiagnostics.clear(); resumeGate.cancel(); repo.settings.registerOnSharedPreferenceChangeListener(resumePreferences)
+        removedEntry = null; RecoveryDiagnostics.clear(); resumeGate.cancel(); repo.settings.registerOnSharedPreferenceChangeListener(resumePreferences)
         preloader = AccountPreloader(this, repo)
         focus = AudioFocusCoordinator(this) { change ->
             if (epoch != lifecycleEpoch || quiescing) return@AudioFocusCoordinator
@@ -208,10 +215,10 @@ class JiayinMediaService : MediaLibraryService() {
             }
         })
         controls = SessionPlayer(player, {
-            SessionPosition(state.entries.map { (tracks[it.trackId]?.duration ?: 0) * 1000L },
+            SessionPosition((0 until player.mediaItemCount).map { i -> (tracks[player.getMediaItemAt(i).mediaId]?.duration ?: 0) * 1000L },
                 (0 until player.mediaItemCount).map { i -> isServerSeek(player.getMediaItemAt(i)) },
                 if (state.current?.key == offsetKey) offsetMs else 0,
-                pendingSeek?.takeIf { it.first == state.current?.key }?.second, state.discovery?.enabled == true)
+                pendingSeek?.takeIf { it.first == state.current?.key }?.second, (state.discovery?.enabled == true || state.index < state.entries.lastIndex), (state.index > 0 || state.history.isNotEmpty()))
         }) { action, index, position ->
             val result = SettableFuture.create<Void>()
             scope.launch {
@@ -219,9 +226,9 @@ class JiayinMediaService : MediaLibraryService() {
                     commands.withLock {
                         check(epoch == lifecycleEpoch && !quiescing && repo.currentSession()) { "Session replaced" }
                         if (action == "seek") {
-                            if (index in state.entries.indices && index != player.currentMediaItemIndex) {
-                                cancelResume("queue-jump"); generation++; offsetKey = null; offsetMs = 0
-                                state = state.copy(index = index, positionMs = 0); player.seekTo(index, 0)
+                            if (index in 0 until player.mediaItemCount && index != player.currentMediaItemIndex) {
+                                cancelResume("queue-jump")
+                                player.seekTo(index, 0)
                             }
                             val seek = seekAbsolute(position)
                             seek.addListener({ try { seek.get(); result.set(null) } catch (e: Exception) { result.setException(e) } }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
@@ -246,7 +253,7 @@ class JiayinMediaService : MediaLibraryService() {
                 if (com.eddyizm.tempus.BuildConfig.DEBUG) android.util.Log.d("JiayinSession", "state=${p.playbackState} ready=${p.playWhenReady} index=${p.currentMediaItemIndex} count=${p.mediaItemCount} metadata=${!p.mediaMetadata.title.isNullOrBlank()}")
                 if (installing || quiescing || epoch != lifecycleEpoch) return
                 if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
-                    val index = p.currentMediaItemIndex.coerceAtLeast(0)
+                    val index = windowStart + p.currentMediaItemIndex.coerceAtLeast(0)
                     val key = state.entries.getOrNull(index)?.key
                     if (key != lastKey) {
                         cancelResume("track-change"); pendingSeek = null; seekTask?.cancel()
@@ -254,19 +261,39 @@ class JiayinMediaService : MediaLibraryService() {
                         val history = if (!goingBack && lastKey != null) (state.history + lastKey!!).takeLast(2000) else state.history
                         state = state.copy(index = index, positionMs = 0, history = history)
                         lastKey = key; completionKey = null; heardMs = 0; heardThisPlay = 0; retryCount = 0; retryJob?.cancel()
-                        if (key != offsetKey) { offsetMs = 0; offsetKey = null }
+                        if (key != offsetKey) clearSegment(false)
                         generation++
                         audioEffects.refresh(tracks[state.current?.trackId])
                         refreshUpcoming()
+                        if (state.entries.size > 256 && (p.currentMediaItemIndex < 2 && windowStart > 0 ||
+                                p.mediaItemCount - p.currentMediaItemIndex < 6 && windowStart + p.mediaItemCount < state.entries.size)) {
+                            shiftWindow()
+                        }
+                        persist()
                     }
                     goingBack = false
                     if (transitionReason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
                         flushListening(completed = true); completionKey = null; heardThisPlay = 0
+                        if (offsetMs > 0) {
+                            clearSegment(true)
+                            state = state.copy(positionMs = 0)
+                            persist()
+                        }
                     }
                 }
                 if (events.contains(Player.EVENT_IS_PLAYING_CHANGED)) {
                     if (!p.isPlaying) flushListening()
                     lastTick = SystemClock.elapsedRealtime(); persist()
+                }
+                if (p.playbackState == Player.STATE_ENDED && p.playWhenReady &&
+                    (state.index < state.entries.lastIndex || state.repeat == Player.REPEAT_MODE_ALL)) {
+                    val expected = generation
+                    control(epoch) {
+                        if (generation == expected && player.playWhenReady && player.playbackState == Player.STATE_ENDED) {
+                            jumpTo(if (state.index < state.entries.lastIndex) state.index + 1 else 0)
+                        }
+                    }
+                    return
                 }
                 if (p.playbackState == Player.STATE_ENDED && state.repeat == Player.REPEAT_MODE_OFF) {
                     flushListening(completed = true)
@@ -315,7 +342,11 @@ class JiayinMediaService : MediaLibraryService() {
             // Restore and button commands share the same lock. An old paused queue must never
             // supersede a song the user has just chosen while startup IO is still running.
             commands.withLock {
-                val restored = withContext(Dispatchers.IO) { tracks = repo.library().tracks.associateBy { it.id }; repo.get("queue", "active", QueueState::class.java) }
+                val restored = withContext(Dispatchers.IO) {
+                    val saved = repo.get("queue", "active", QueueState::class.java)
+                    val position = repo.get("queue", "position", QueueCheckpoint::class.java)
+                    if (saved != null && position != null) position.applyTo(saved) else saved
+                }
                 if (state.entries.isEmpty() && restored != null) install(restored, false)
                 queueLoaded = true
                 publish()
@@ -325,8 +356,10 @@ class JiayinMediaService : MediaLibraryService() {
                 val now = SystemClock.elapsedRealtime()
                 if (player.isPlaying && lastTick > 0) { val elapsed = (now - lastTick).coerceIn(0, 1500); heardMs += elapsed; heardThisPlay += elapsed }
                 lastTick = now
-                if (player.mediaItemCount > 0) state = state.copy(positionMs = absolutePosition())
-                publish()
+                if (player.isPlaying || sleepUntil > 0) {
+                    if (player.mediaItemCount > 0) state = state.copy(positionMs = absolutePosition())
+                    publish(tick = true)
+                }
                 if (player.playWhenReady && state.entries.lastIndex - state.index <= 5) extendDiscovery()
                 if (player.isPlaying && now / 2000 != (now - 500) / 2000) { persist(); flushListening() }
             }
@@ -374,7 +407,106 @@ class JiayinMediaService : MediaLibraryService() {
         val uri = item?.localConfiguration?.uri ?: return false
         return uri.scheme == "jiayin-stream" && uri.getQueryParameter("format")?.let { it != "raw" } == true
     }
-    private fun publish() { if (quiescing || !repo.currentSession()) return; audioEffects.refresh(tracks[state.current?.trackId]); if (::controls.isInitialized) controls.refresh(); updateFavoriteButton(); PlaybackHub.mutable.value = PlaybackState(state.copy(positionMs = if (player.mediaItemCount > 0) absolutePosition() else state.positionMs), state.current?.trackId?.let { tracks[it] }, player.isPlaying, player.playbackState == Player.STATE_BUFFERING, cause, error, true, sleepUntil, discoveryNotice) }
+    private fun wantsPlayback() = player.playWhenReady || (pendingSeek != null && cause == PauseCause.NONE)
+    private fun publish(tick: Boolean = false) {
+        if (quiescing || !repo.currentSession()) return
+        val track = tracks[state.current?.trackId]
+        audioEffects.refresh(track)
+        if (!tick) {
+            if (::controls.isInitialized) controls.refresh()
+            updateFavoriteButton()
+        }
+        val duration = if (offsetMs == 0L && player.duration > 0) player.duration else (track?.duration ?: 0) * 1000L
+        PlaybackHub.mutable.value = PlaybackState(
+            state.copy(positionMs = if (player.mediaItemCount > 0) absolutePosition() else state.positionMs), track,
+            player.isPlaying, player.playbackState == Player.STATE_BUFFERING || pendingSeek != null,
+            cause, error, queueLoaded, sleepUntil, discoveryNotice, wantsPlayback(), duration,
+            duration > 0 && (player.isCurrentMediaItemSeekable || isServerSeek(player.currentMediaItem)))
+    }
+
+    // A timeOffset URI is a one-pass source. Never leave it attached to the logical queue.
+    private fun clearSegment(restart: Boolean) {
+        val item = segmentOriginal
+        val i = segmentIndex
+        segmentOriginal = null; segmentIndex = -1; offsetMs = 0; offsetKey = null
+        if (item == null || i !in 0 until player.mediaItemCount) return
+        installing = true
+        try {
+            player.replaceMediaItem(i, item)
+            if (restart) player.seekTo(i, 0)
+        } finally { installing = false }
+    }
+
+    private fun mediaWindow(queue: QueueState): PlaybackWindow =
+        if (queue.entries.size <= 256) PlaybackWindow(0, queue.entries.size)
+        else PlaybackWindow.around(queue.entries.size, queue.index)
+
+    private fun applyRepeat() {
+        player.repeatMode = if (state.repeat == Player.REPEAT_MODE_ALL &&
+            player.mediaItemCount < state.entries.size) Player.REPEAT_MODE_OFF else state.repeat
+    }
+
+    /** Keep the playing MediaSource (including its decoder and buffer) while changing neighbours. */
+    private suspend fun surround(next: QueueState): Boolean {
+        val before = state.current?.key
+        val expected = generation
+        val window = mediaWindow(next)
+        val catalog = tracks
+        val scoped = repo
+        val neighbours = withContext(Dispatchers.IO) {
+            fun items(from: Int, to: Int) = next.entries.subList(from, to).map {
+                AccountDownloads.mediaItem(this@JiayinMediaService, scoped, catalog.getValue(it.trackId))
+            }
+            items(window.first, next.index) to items(next.index + 1, window.end)
+        }
+        if (expected != generation || before != state.current?.key || quiescing || !scoped.currentSession()) return false
+        val pos = absolutePosition()
+        val current = player.currentMediaItemIndex
+        installing = true
+        try {
+            state = next.copy(positionMs = pos)
+            windowStart = window.first
+            player.replaceMediaItems(current + 1, player.mediaItemCount, neighbours.second)
+            player.replaceMediaItems(0, current, neighbours.first)
+            if (segmentOriginal != null) segmentIndex = next.index - window.first
+            applyRepeat()
+        } finally { installing = false }
+        publish(); preload()
+        return true
+    }
+
+    private fun shiftWindow() {
+        val n = ++windowRevision
+        scope.launch {
+            yield()
+            commands.withLock {
+                if (n == windowRevision && !quiescing && state.current != null) surround(state)
+            }
+        }
+    }
+
+    private fun jumpTo(index: Int) {
+        if (index !in state.entries.indices) return
+        if (index == state.index) { seekAbsolute(0); play(); return }
+        val local = index - windowStart
+        if (local in 0 until player.mediaItemCount) {
+            player.seekTo(local, 0)
+            play()
+        } else {
+            val key = state.entries[index].key
+            val previous = state.current?.key
+            val back = goingBack
+            goingBack = false
+            val expected = generation
+            scope.launch {
+                commands.withLock {
+                    if (generation != expected || state.entries.getOrNull(index)?.key != key) return@withLock
+                    val history = if (previous == null || back) state.history else (state.history + previous).takeLast(2000)
+                    install(state.copy(index = index, history = history, positionMs = 0), true, tracks)
+                }
+            }
+        }
+    }
     private fun updateFavoriteButton() {
         if (!::session.isInitialized) return
         val t = tracks[state.current?.trackId]
@@ -393,7 +525,20 @@ class JiayinMediaService : MediaLibraryService() {
         // The initial empty state is not a user edit and must never replace the saved queue.
         if (!queueLoaded) return
         val snapshot = state.copy(positionMs = if (player.mediaItemCount > 0) absolutePosition() else state.positionMs)
-        storage.launch { repo.put("queue", "active", snapshot) }
+        val target = repo
+        val old = lastSnapshot
+        val structural = old == null || old.entries !== snapshot.entries || old.index != snapshot.index ||
+            old.repeat != snapshot.repeat || old.shuffled != snapshot.shuffled || old.discovery != snapshot.discovery ||
+            old.history !== snapshot.history || old.source != snapshot.source
+        lastSnapshot = snapshot
+        storage.launch {
+            if (structural) target.transaction {
+                target.put("queue", "active", snapshot)
+                target.dao.delete(target.account, "queue", "position")
+            } else snapshot.current?.let {
+                target.put("queue", "position", QueueCheckpoint(it.key, snapshot.index, snapshot.positionMs))
+            }
+        }
     }
     private fun flushListening(completed: Boolean = false, skip: Boolean = false) {
         val id = state.current?.trackId ?: return
@@ -404,30 +549,42 @@ class JiayinMediaService : MediaLibraryService() {
         if (elapsed > 0 || countCompletion || skip) storage.launch { repo.record(id, elapsed, countCompletion, skip) }
     }
     private fun child(track: Track) = Child(track.id, title = track.title, album = track.album, artist = track.artist, coverArtId = track.cover.ifBlank { null }, duration = track.duration, genre = track.genre, albumId = track.albumId, artistId = track.artistId)
-    private suspend fun install(next: QueueState, start: Boolean) {
-        cancelResume("new-queue"); pendingSeek = null; seekTask?.cancel()
+    private suspend fun install(next: QueueState, start: Boolean, catalog: Map<String, Track>? = null, ticket: String? = null) {
+        removedEntry = null; cancelResume("new-queue"); pendingSeek = null; seekTask?.cancel()
         discoveryAttempt = null; discoveryNotice = null; pendingDiscoveryNext = null
         val request = commandNumber.incrementAndGet()
-        val map = withContext(Dispatchers.IO) { repo.library().tracks.associateBy { it.id } }
-        val valid = next.entries.filter { it.trackId in map }
-        val currentKey = next.current?.key
-        val targetIndex = valid.indexOfFirst { it.key == currentKey }.coerceAtLeast(0)
-        val items = withContext(Dispatchers.IO) { valid.map { AccountDownloads.mediaItem(this@JiayinMediaService, repo, map.getValue(it.trackId)) }.toMutableList() }
-        if (request != commandNumber.get()) return
-        flushListening(); installing = true
-        tracks = map; state = next.copy(entries = valid, index = targetIndex); queueLoaded = true
-        offsetMs = 0; offsetKey = null; generation++; retryCount = 0; retryJob?.cancel(); error = null
+        val scoped = repo
+        val map = catalog ?: withContext(Dispatchers.IO) { scoped.library().tracks.associateBy { it.id } }
+        val filtered = withContext(Dispatchers.Default) {
+            val valid = next.entries.filter { it.trackId in map }
+            val key = next.current?.key
+            val target = valid.indexOfFirst { it.key == key }
+            next.copy(entries = valid, index = target.coerceAtLeast(0), positionMs = if (target < 0) 0 else next.positionMs)
+        }
+        val window = mediaWindow(filtered)
+        val targetIndex = filtered.index - window.first
+        val items = withContext(Dispatchers.IO) {
+            filtered.entries.subList(window.first, window.end).map {
+                AccountDownloads.mediaItem(this@JiayinMediaService, scoped, map.getValue(it.trackId))
+            }.toMutableList()
+        }
+        val target = items.getOrNull(targetIndex)
+        val offset = if (isServerSeek(target)) filtered.positionMs / 1000 * 1000 else 0
+        if (offset > 0) items[targetIndex] = withContext(Dispatchers.IO) {
+            AccountDownloads.mediaItem(this@JiayinMediaService, scoped, map.getValue(filtered.current!!.trackId), (offset / 1000).toInt())
+        }
+        if (request != commandNumber.get() || (ticket != null && PlaybackHub.requested != ticket) || !scoped.currentSession()) return
+        flushListening(); installing = true; windowRevision++
+        tracks = map; state = filtered; queueLoaded = true; windowStart = window.first
+        generation++; retryCount = 0; retryJob?.cancel(); error = null
         if (lastKey != state.current?.key) { heardThisPlay = 0; completionKey = null }
         lastKey = state.current?.key
-        val target = items.getOrNull(targetIndex)
-        val targetUri = target?.localConfiguration?.uri
-        if (state.positionMs > 0 && targetUri?.scheme == "jiayin-stream" && targetUri.getQueryParameter("format")?.let { it != "raw" } == true && !AccountDownloads.downloaded(this, repo.account, state.current?.trackId.orEmpty())) {
-            offsetMs = state.positionMs / 1000 * 1000; offsetKey = state.current?.key
-            items[targetIndex] = AccountDownloads.mediaItem(this@JiayinMediaService, repo, map.getValue(state.current!!.trackId), (offsetMs / 1000).toInt())
-        }
+        offsetMs = if (isServerSeek(items.getOrNull(targetIndex))) offset else 0
+        offsetKey = lastKey.takeIf { offsetMs > 0 }
+        segmentOriginal = target.takeIf { offsetMs > 0 }; segmentIndex = targetIndex
         player.playWhenReady = false
         if (items.isEmpty()) player.clearMediaItems() else player.setMediaItems(items, targetIndex, state.positionMs - offsetMs)
-        player.repeatMode = state.repeat; player.shuffleModeEnabled = false
+        applyRepeat(); player.shuffleModeEnabled = false
         if (start) player.prepare(); installing = false
         if (start) play() else focus.abandon()
         persist(); publish(); preload()
@@ -453,6 +610,7 @@ class JiayinMediaService : MediaLibraryService() {
         if (why == PauseCause.FOCUS && !player.playWhenReady && cause != PauseCause.NONE) return
         if (why != PauseCause.FOCUS) cancelResume(why.name)
         pendingSeek = null; seekTask?.cancel()
+        RecoveryDiagnostics.record("pause=" + why.name)
         cause = why; pendingDiscoveryNext = null; retryJob?.cancel(); generation++; flushListening(); player.pause()
         if (abandon) focus.abandon()
         persist(); publish()
@@ -461,17 +619,16 @@ class JiayinMediaService : MediaLibraryService() {
         if (quiescing || !repo.currentSession()) return
         if (state.entries.isEmpty()) return
         flushListening(skip = player.isPlaying)
-        if (state.index < state.entries.lastIndex) player.seekTo(state.index + 1, 0)
-        else if (state.repeat == Player.REPEAT_MODE_ALL) player.seekTo(0, 0)
+        if (state.index < state.entries.lastIndex) return jumpTo(state.index + 1)
+        else if (state.repeat == Player.REPEAT_MODE_ALL) return jumpTo(0)
         else if (state.discovery?.enabled == true) { discoveryAttempt = null; extendDiscovery(manualNext = true); return }
-        else { pause(PauseCause.USER); return }
-        play()
+        else pause(PauseCause.USER)
     }
     private fun previous() {
         if (quiescing || !repo.currentSession()) return
         val key = state.history.lastOrNull()
         val index = state.entries.indexOfFirst { it.key == key }
-        if (index >= 0) { state = state.copy(history = state.history.dropLast(1)); goingBack = true; player.seekTo(index, 0) } else seekAbsolute(0)
+        if (index >= 0) { state = state.copy(history = state.history.dropLast(1)); goingBack = true; return jumpTo(index) } else seekAbsolute(0)
         play()
     }
     private fun seekAbsolute(position: Long): ListenableFuture<Void?> {
@@ -481,8 +638,8 @@ class JiayinMediaService : MediaLibraryService() {
         val target = position.coerceAtLeast(0).let { if (duration > 0) it.coerceAtMost(duration - 1) else it }
         generation++; val expected = generation; retryJob?.cancel(); seekTask?.cancel()
         val result = SettableFuture.create<Void>()
-        val wasPlaying = player.playWhenReady || (pendingSeek != null && cause == PauseCause.NONE)
-        if (isServerSeek(player.currentMediaItem) && !AccountDownloads.downloaded(this, repo.account, state.current?.trackId.orEmpty())) {
+        val wasPlaying = wantsPlayback()
+        if (isServerSeek(player.currentMediaItem)) {
             pendingSeek = key to target; player.pause()
             seekTask = scope.launch {
                 try {
@@ -516,13 +673,15 @@ class JiayinMediaService : MediaLibraryService() {
         val track = tracks[state.current?.trackId] ?: return
         val item = withContext(Dispatchers.IO) { AccountDownloads.mediaItem(this@JiayinMediaService, repo, track) }
         if (generation != expected || state.current?.key != key) return
-        val uri = item.localConfiguration?.uri ?: return
-        val transcoded = uri.scheme == "jiayin-stream" && uri.getQueryParameter("format")?.let { it != "raw" } == true && !AccountDownloads.downloaded(this, repo.account, track.id)
+        val transcoded = isServerSeek(item)
         val start = if (transcoded) (position / 1000) * 1000 else 0
-        val adjusted = if (transcoded) AccountDownloads.mediaItem(this@JiayinMediaService, repo, track, (start / 1000).toInt()) else item
-        offsetMs = start; offsetKey = key
+        val adjusted = if (start > 0) withContext(Dispatchers.IO) { AccountDownloads.mediaItem(this@JiayinMediaService, repo, track, (start / 1000).toInt()) } else item
+        if (generation != expected || state.current?.key != key || quiescing) return
+        offsetMs = if (isServerSeek(adjusted)) start else 0L
+        offsetKey = key.takeIf { offsetMs > 0 }
+        segmentOriginal = item.takeIf { offsetMs > 0 }; segmentIndex = index
         installing = true
-        player.replaceMediaItem(index, adjusted); player.seekTo(index, position - start); player.prepare()
+        player.replaceMediaItem(index, adjusted); player.seekTo(index, position - offsetMs); player.prepare()
         installing = false
         if (resume && focus.request()) { cause = PauseCause.NONE; player.play() }
         error = null; publish()
@@ -530,43 +689,21 @@ class JiayinMediaService : MediaLibraryService() {
     private fun refreshUpcoming() {
         val expected = generation
         val indices = (player.currentMediaItemIndex + 1..(player.currentMediaItemIndex + 2).coerceAtMost(player.mediaItemCount - 1)).toList()
-        val upcoming = indices.mapNotNull { i -> state.entries.getOrNull(i)?.let { e -> tracks[e.trackId]?.let { Triple(i, e.key, it) } } }
+        val upcoming = indices.mapNotNull { i -> state.entries.getOrNull(windowStart + i)?.let { e -> tracks[e.trackId]?.let { Triple(i, e.key, it) } } }
         scope.launch {
             val items = withContext(Dispatchers.IO) { upcoming.map { (i, key, t) -> Triple(i, key, AccountDownloads.mediaItem(this@JiayinMediaService, repo, t)) } }
             if (expected != generation) return@launch
             installing = true
-            for ((i, key, item) in items) if (state.entries.getOrNull(i)?.key == key) player.replaceMediaItem(i, item)
+            for ((i, key, item) in items) if (state.entries.getOrNull(windowStart + i)?.key == key) player.replaceMediaItem(i, item)
             installing = false
-            QueuePreloader.preload(this@JiayinMediaService, player)
+            preload()
         }
     }
     /** Apply queue edits in-place: preserve the current source/buffer and audible position. */
     private suspend fun editQueue(next: QueueState) {
         if (next.current?.key != state.current?.key || next.entries.isEmpty()) { install(next, player.playWhenReady); return }
-        val expected = generation
-        val previous = state
-        val existing = previous.entries.map { it.key }.toMutableList()
-        val missing = next.entries.filter { it.key !in existing }
-        val added = withContext(Dispatchers.IO) { missing.associate { it.key to AccountDownloads.mediaItem(this@JiayinMediaService, repo, tracks.getValue(it.trackId)) } }
-        if (expected != generation) { error = "播放进度已变化，请重试队列操作"; publish(); return }
-        installing = true
-        val cut = state.index + 1
-        if (next.index == state.index && next.entries.take(cut) == previous.entries.take(cut)) {
-            val currentItems = previous.entries.mapIndexed { i, e -> e.key to player.getMediaItemAt(i) }.toMap()
-            val tail = next.entries.drop(cut).map { currentItems[it.key] ?: added.getValue(it.key) }
-            player.replaceMediaItems(cut, player.mediaItemCount, tail)
-            state = next.copy(positionMs = absolutePosition()); generation++; installing = false
-            persist(); publish(); refreshUpcoming(); return
-        }
-        val wanted = next.entries.map { it.key }.toSet()
-        for (i in existing.indices.reversed()) if (existing[i] !in wanted) { player.removeMediaItem(i); existing.removeAt(i) }
-        next.entries.forEachIndexed { i, entry ->
-            val at = existing.indexOf(entry.key)
-            if (at < 0) { player.addMediaItem(i, added.getValue(entry.key)); existing.add(i, entry.key) }
-            else if (at != i) { player.moveMediaItem(at, i); existing.add(i, existing.removeAt(at)) }
-        }
-        state = next.copy(positionMs = absolutePosition()); generation++; installing = false
-        persist(); publish(); refreshUpcoming()
+        if (!surround(next)) { error = "播放进度已变化，请重试队列操作"; publish(); return }
+        generation++; persist()
     }
     private fun continueRecommendations() {
         if (scope.coroutineContext[Job]?.isActive != true) return
@@ -590,7 +727,10 @@ class JiayinMediaService : MediaLibraryService() {
                 val before = state
                 val snapshot = withContext(Dispatchers.IO) {
                     val lib = repo.library()
-                    val available = if (repo.offline) lib.copy(tracks = lib.tracks.filter { AccountDownloads.downloaded(this@JiayinMediaService, repo.account, it.id) }) else lib
+                    val available = if (repo.offline) {
+                        val ids = AccountDownloads.completedIds(this@JiayinMediaService, repo.account)
+                        lib.copy(tracks = lib.tracks.filter { it.id in ids })
+                    } else lib
                     Triple(available, repo.listening(), com.eddyizm.tempus.jiayin.data.OwnershipRepository(repo).effective())
                 }
                 val batch = withContext(Dispatchers.Default) {
@@ -614,9 +754,9 @@ class JiayinMediaService : MediaLibraryService() {
                 tracks = tracks + map
                 val nextIndex = before.entries.size
                 state = state.copy(entries = before.entries + added, discovery = batch.state.copy(relaxedNotified = before.discovery!!.relaxedNotified || relaxed))
-                player.addMediaItems(items)
+                if (before.entries.size > 256) shiftWindow() else player.addMediaItems(items)
                 installing = false
-                if (shouldAdvance) { player.seekTo(nextIndex, 0); play() }
+                if (shouldAdvance && nextIndex - windowStart in 0 until player.mediaItemCount) jumpTo(nextIndex)
                 // Keep 200 prior entries; actual listening statistics live independently.
                 val trim = (state.index - 200).coerceAtLeast(0)
                 if (trim > 0) {
@@ -624,7 +764,9 @@ class JiayinMediaService : MediaLibraryService() {
                     val kept = state.entries.drop(trim)
                     val keys = kept.map { it.key }.toSet()
                     state = state.copy(entries = kept, index = state.index - trim, history = state.history.filter { it in keys })
-                    player.removeMediaItems(0, trim)
+                    if (windowStart >= trim) windowStart -= trim
+                    else { player.removeMediaItems(0, trim - windowStart); windowStart = 0 }
+                    if (segmentOriginal != null) segmentIndex = state.index - windowStart
                     installing = false
                 }
                 generation++
@@ -671,14 +813,18 @@ class JiayinMediaService : MediaLibraryService() {
         publish()
         scope.launch { repo.syncPending() }
     }
+    private var removedEntry: Pair<QueueState, QueueState>? = null
     private suspend fun execute(args: Bundle) {
         when (args.getString("action")) {
             "start" -> {
-                val staged = withContext(Dispatchers.IO) { val id = args.getString("id")!!; repo.get("command", id, QueueState::class.java).also { repo.dao.delete(repo.account, "command", id) } } ?: error("播放队列读取失败，请重新点歌")
-                install(staged, true)
+                val staged = PlaybackHub.staged ?: return
+                if (staged.id != args.getString("id") || staged.id != PlaybackHub.requested ||
+                    staged.account != repo.account || staged.generation != repo.session?.generation) return
+                PlaybackHub.staged = null
+                install(staged.queue, true, staged.tracks, staged.id)
             }
             "refresh-favorites" -> { tracks = withContext(Dispatchers.IO) { repo.library().tracks.associateBy { it.id } } }
-            "toggle" -> if (player.isPlaying || player.playWhenReady) pause(PauseCause.USER) else play()
+            "toggle" -> if (wantsPlayback()) pause(PauseCause.USER) else play()
             "play" -> play()
             "pause" -> pause(PauseCause.USER)
             "next" -> next()
@@ -689,20 +835,36 @@ class JiayinMediaService : MediaLibraryService() {
                 val original = state.copy(shuffled = false, positionMs = absolutePosition())
                 editQueue(QueueEngine.toggle(original, tracks))
             }
-            "repeat" -> { state = state.copy(repeat = (state.repeat + 1) % 3, discovery = state.discovery?.copy(enabled = false)); generation++; player.repeatMode = state.repeat; persist() }
+            "repeat" -> { state = state.copy(repeat = (state.repeat + 1) % 3, discovery = state.discovery?.copy(enabled = false)); generation++; applyRepeat(); preloader?.preload(player); persist() }
             "discovery" -> {
                 val enabled = args.getBoolean("enabled")
                 state = state.copy(discovery = (state.discovery ?: DiscoveryState()).copy(enabled = enabled), repeat = if (enabled) Player.REPEAT_MODE_OFF else state.repeat)
-                player.repeatMode = state.repeat; generation++; discoveryAttempt = null; discoveryNotice = null; persist()
+                applyRepeat(); generation++; discoveryAttempt = null; discoveryNotice = null; persist()
                 if (enabled && state.entries.lastIndex - state.index <= 5) extendDiscovery()
             }
             "insert" -> {
                 if (tracks[args.getString("track")] == null) tracks = withContext(Dispatchers.IO) { repo.library().tracks.associateBy { it.id } }
                 editQueue(QueueEngine.insert(state.copy(positionMs = absolutePosition()), listOf(args.getString("track")!!), args.getBoolean("next")))
             }
-            "jump" -> { val i = args.getInt("index"); if (i in state.entries.indices) { player.seekTo(i, 0); play() } }
+            "jump" -> { val i = args.getInt("index"); jumpTo(i) }
             "move" -> editQueue(QueueEngine.move(state.copy(positionMs = absolutePosition()), args.getInt("from"), args.getInt("to")))
-            "remove" -> editQueue(QueueEngine.remove(state.copy(positionMs = absolutePosition()), args.getInt("index")))
+            "remove" -> {
+                val key = args.getString("key")
+                val index = if (key != null) state.entries.indexOfFirst { it.key == key } else args.getInt("index", -1)
+                if (index !in state.entries.indices) return
+                val before = state.copy(positionMs = absolutePosition())
+                editQueue(QueueEngine.remove(before, index))
+                removedEntry = before to state
+            }
+            "undo-remove" -> {
+                val (before, after) = removedEntry ?: return
+                removedEntry = null
+                if (state.entries !== after.entries || args.getString("key")?.let { id -> before.entries.none { it.key == id } } != false) {
+                    error = "队列已变化，无法撤销"; publish(); return
+                }
+                val index = before.entries.indexOfFirst { it.key == state.current?.key }
+                editQueue(if (index < 0) before.copy(positionMs = 0) else state.copy(entries = before.entries, index = index))
+            }
             "reorder" -> {
                 val keys = args.getStringArrayList("keys").orEmpty(); val byKey = state.entries.associateBy { it.key }
                 if (keys.size == byKey.size && keys.toSet() == byKey.keys) {

@@ -15,8 +15,8 @@ android {
         //noinspection OldTargetApi
         targetSdk = 37
 
-        versionCode 10018
-        versionName '1.0.0-preview.18-rc.1'
+        versionCode 10021
+        versionName '1.0.0-preview.19'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
 
         javaCompileOptions {

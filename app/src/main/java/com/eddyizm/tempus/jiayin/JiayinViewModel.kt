@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.offline.Download
+import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadService
 import androidx.media3.exoplayer.scheduler.Requirements
 import androidx.media3.session.MediaController
@@ -26,7 +27,8 @@ import java.util.UUID
 
 data class DownloadInfo(val id: String, val progress: Float, val state: Int, val bytes: Long, val trackId: String = id)
 data class ServerUiState(val profiles: List<ServerProfile> = emptyList(), val busy: Boolean = false, val blocking: Boolean = false, val status: String = "", val error: String? = null, val offlineTarget: ServerProfile? = null, val footprints: Map<String, AccountFootprint> = emptyMap())
-data class SearchUiState(val active: Boolean = false, val focusKeyboard: Boolean = true, val query: String = "", val scope: SearchScope = SearchScope(), val category: SearchKind = SearchKind.ALL, val hits: List<SearchDocument> = emptyList(), val history: List<SearchHistory> = emptyList(), val busy: Boolean = false)
+data class SearchUiState(val active: Boolean = false, val focusKeyboard: Boolean = true, val query: String = "", val scope: SearchScope = SearchScope(), val category: SearchKind = SearchKind.ALL, val hits: List<SearchDocument> = emptyList(), val history: List<SearchHistory> = emptyList(), val busy: Boolean = false, val offlineOnly: Boolean = false)
+@androidx.annotation.OptIn(UnstableApi::class)
 data class HomeState(
     val configured: Boolean = false, val loading: Boolean = true, val preparationError: String? = null, val status: String = "正在读取曲库",
     val library: Library = Library(), val records: Map<String, Listening> = emptyMap(),
@@ -36,8 +38,10 @@ data class HomeState(
     val recommendations: List<Recommendation> = emptyList(), val downloads: List<DownloadInfo> = emptyList(),
     val pending: Int = 0, val uncertain: Int = 0, val connection: String = "尚未测试连接", val message: String? = null, val lyrics: Lyrics? = null,
     val lyricsBusy: Boolean = false, val lyricMatches: List<LyricMatch> = emptyList(),
-    val syncing: Boolean = false,
-)
+    val syncing: Boolean = false, val preparing: String? = null, val waitingNetwork: Boolean = false,
+) {
+    val availableIds by lazy { downloads.filter { it.state == Download.STATE_COMPLETED }.map { it.trackId }.toSet() }
+}
 @androidx.annotation.OptIn(UnstableApi::class)
 class JiayinViewModel(app: Application) : AndroidViewModel(app) {
     var repo = JiayinRepository.get(app).scoped()
@@ -186,14 +190,14 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
     private fun connect() {
         if (controllerFuture != null || frozen || !repo.configured) return
         val future = runCatching { MediaController.Builder(getApplication(), SessionToken(getApplication(), ComponentName(getApplication(), JiayinMediaService::class.java))).buildAsync() }
-            .getOrElse { message("播放服务暂不可用，请重新打开应用"); return }
+            .getOrElse { finishPending(PlaybackHub.requested); message("播放服务暂不可用，请重新打开应用"); return }
         controllerFuture = future
         val expected = repo.session
         future.addListener({ if (expected != repo.session || frozen || future !== controllerFuture) { MediaController.releaseFuture(future); return@addListener }; runCatching {
             controller = future.get()
             while (pendingCommands.isNotEmpty()) send(pendingCommands.removeFirst())
             command("foreground") { putLong("enteredAt", lastForegroundAt) }
-        }.onFailure { message("播放服务连接失败：${it.cause?.message ?: it.message}"); controllerFuture = null } }, ContextCompat.getMainExecutor(getApplication()))
+        }.onFailure { finishPending(PlaybackHub.requested); message("播放服务连接失败：${it.cause?.message ?: it.message}"); controllerFuture = null } }, ContextCompat.getMainExecutor(getApplication()))
     }
     suspend fun refreshLocal() {
         val expected = ++refreshNumber
@@ -203,10 +207,16 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
         val rules = withContext(Dispatchers.IO) { repo.list("folder-region", PathRegionRule::class.java) }
         val ownership = withContext(Dispatchers.IO) { OwnershipRepository(repo).effective() }
         val personalOwnership = withContext(Dispatchers.IO) { OwnershipRepository(repo).personal().map { it.trackId }.toSet() }
-        val index = withContext(Dispatchers.Default) { LibraryIndex.build(local.first, artists, rules, AndroidNameOrdering(), ownership) }
+        val before = state.value
+        val index = withContext(Dispatchers.Default) {
+            val reusable = before.artists == artists && before.regionRules == rules && before.index.ownership == ownership
+            (if (reusable) before.index.withEdits(local.first) else null)
+                ?: LibraryIndex.build(local.first, artists, rules, AndroidNameOrdering(), ownership)
+        }
         val recommendations = withContext(Dispatchers.Default) { RecommendationEngine.recommend(local.first.tracks, local.second, System.currentTimeMillis() / 86_400_000 + batch, ownership = ownership, owned = local.first.playlists.flatMap { it.tracks }.toSet()) }
         if (expected != refreshNumber) return
         mutable.update { it.copy(configured = repo.configured, loading = false, library = local.first, records = local.second, artists = artists, recommendations = recommendations, pending = local.third, uncertain = uncertain, index = index, regionRules = rules, personalOwnership = personalOwnership) }
+        if (downloadJob?.isActive != true) watchDownloads(showDownloads)
         if (search.value.active) updateSearch(search.value.query)
     }
     fun openSearch(scope: SearchScope = SearchScope()) {
@@ -379,16 +389,26 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
     fun command(action: String, build: Bundle.() -> Unit = {}) {
         if (frozen || !repo.configured) return
         val args = Bundle().apply { putString("action", action); putString("account", repo.account); putLong("generation", repo.session?.generation ?: -1); build() }
-        if (controller == null) { if (pendingCommands.size < 64) pendingCommands.addLast(args); connect(); return }
+        if (controller == null) { if (action == "start") pendingCommands.removeAll { it.getString("action") == "start" }
+            if (pendingCommands.size < 64 || action == "start") pendingCommands.addLast(args)
+            connect(); return }
         send(args)
     }
+    private fun finishPending(id: String?) {
+        if (id != null && PlaybackHub.requested == id) {
+            PlaybackHub.staged = null
+            mutable.update { it.copy(preparing = null) }
+        }
+    }
     private fun send(args: Bundle) {
+        val ticket = args.getString("id").takeIf { args.getString("action") == "start" }
+        if (ticket != null && ticket != PlaybackHub.requested) return
         val active = controller ?: return
         val command = SessionCommand(PlaybackHub.COMMAND, Bundle.EMPTY)
-        if (!active.isSessionCommandAvailable(command)) { message("播放服务尚未准备好，请稍后重试"); return }
+        if (!active.isSessionCommandAvailable(command)) { finishPending(ticket); message("播放服务尚未准备好，请稍后重试"); return }
         val result = active.sendCustomCommand(command, args)
         val expected = repo.session
-        result.addListener({ if (repo.session != expected || frozen) return@addListener; runCatching {
+        result.addListener({ if (repo.session != expected || frozen) return@addListener; finishPending(ticket); runCatching {
             if (result.get().resultCode != androidx.media3.session.SessionResult.RESULT_SUCCESS) message("播放操作未完成，请重试")
         }.onFailure { message("播放服务连接已断开，请重新点播放"); controller = null; controllerFuture = null } }, ContextCompat.getMainExecutor(getApplication()))
     }
@@ -416,26 +436,55 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun start(tracks: List<Track>, shuffle: Boolean = false, source: String = "播放队列", index: Int = 0, discovery: DiscoveryState? = null) = task {
         if (tracks.isEmpty()) { message("这里还没有歌曲"); return@task }
-        val recent = state.value.records.values.sortedByDescending { it.lastHeard }.take(100).map { it.id }.toSet()
-        val queue = withContext(Dispatchers.Default) { QueueEngine.create(tracks.map { it.id }, source, shuffle, tracks.associateBy { it.id }, recent).let { if (shuffle) it else it.copy(index = index.coerceIn(0, tracks.lastIndex)) } }
         val id = UUID.randomUUID().toString()
-        withContext(Dispatchers.IO) { repo.put("command", id, queue.copy(discovery = discovery)) }
+        PlaybackHub.requested = id
+        val snapshot = state.value
+        val target = repo
+        mutable.update { it.copy(preparing = tracks.getOrNull(index)?.title ?: source) }
+        val staged = withContext(Dispatchers.Default) {
+            val recent = if (shuffle) snapshot.records.values.sortedByDescending { it.lastHeard }.take(100).map { it.id }.toSet() else emptySet()
+            val library = snapshot.index.tracks
+            val catalog = if (tracks.all { it.id in library }) library else library + tracks.associateBy { it.id }
+            val queue = QueueEngine.create(tracks.map { it.id }, source, shuffle, catalog, recent)
+            PlaybackHub.Start(id, target.account, target.session?.generation, queue.copy(index = if (shuffle) queue.index else index.coerceIn(0, tracks.lastIndex), discovery = discovery), catalog)
+        }
+        if (PlaybackHub.requested != id || frozen || target !== repo) return@task
+        PlaybackHub.staged = staged
         command("start") { putString("id", id) }
     }
-    fun favorite(track: Track) = task { withContext(Dispatchers.IO) { repo.favorite(repo.library().tracks.find { it.id == track.id } ?: track) }; refreshLocal(); command("refresh-favorites"); repo.syncPending(); refreshLocal() }
-    fun discover() {
+    fun favorite(track: Track) = task {
+        withContext(Dispatchers.IO) { repo.favorite(track) }
+        refreshLocal()
+        command("refresh-favorites")
+        message((if (state.value.index.tracks[track.id]?.starred == true) "已加入我喜欢" else "已取消喜欢") + " · 本机已保存，等待同步")
+        repo.syncPending()
+        val pending = withContext(Dispatchers.IO) { repo.dao.list(repo.account, "outbox").size }
+        mutable.update { it.copy(pending = pending) }
+    }
+    fun discover(onReady: () -> Unit = {}) {
         if (discoveryJob?.isActive == true) return
         discoveryJob = task {
+            val previous = PlaybackHub.requested
+            mutable.update { it.copy(preparing = "正在选歌") }
+            try {
             val snapshot = withContext(Dispatchers.IO) { Triple(repo.library(), repo.listening(), repo.get("discovery", "recent", Array<String>::class.java)?.toList().orEmpty()) }
-            val eligible = if (repo.offline) snapshot.first.copy(tracks = snapshot.first.tracks.filter { AccountDownloads.downloaded(getApplication(), repo.account, it.id) }) else snapshot.first
+            val eligible = if (repo.offline) withContext(Dispatchers.IO) {
+                val ids = AccountDownloads.completedIds(getApplication(), repo.account)
+                snapshot.first.copy(tracks = snapshot.first.tracks.filter { it.id in ids })
+            } else snapshot.first
             val result = withContext(Dispatchers.Default) { DiscoveryEngine.extend(eligible, snapshot.second, DiscoveryState(recent = snapshot.third), emptyList(), emptySet(), System.nanoTime(), 30, state.value.index.ownership) }
+            if (previous != PlaybackHub.requested) return@task
             val picks = result.picks
-            if (picks.isEmpty()) { message("没有更多未收藏、未加入歌单的歌曲了"); return@task }
+            if (picks.isEmpty()) { message(if (repo.offline) "离线仅选已下载且未收藏、未加入歌单的歌曲，可前往我喜欢" else "没有更多未收藏、未加入歌单的歌曲了，可前往我喜欢"); return@task }
             val byId = snapshot.first.tracks.associateBy { it.id }
             withContext(Dispatchers.IO) { repo.put("discovery", "recent", (snapshot.third + picks.map { it.id }).takeLast(150)) }
-            mutable.update { it.copy(recommendations = picks) }
+            if (previous != PlaybackHub.requested) return@task
             start(picks.mapNotNull { byId[it.id] }, source = "随便听听 · ∞", discovery = result.state.copy(relaxedNotified = result.window < 10)).join()
+            onReady()
             message(if (result.window < 10) "无限听歌已开启；候选较少，歌手间隔已放宽" else "无限听歌已开启 · 相邻 10 首歌手不重复")
+            } finally {
+                if (PlaybackHub.requested == previous) mutable.update { it.copy(preparing = null) }
+            }
         }
     }
     fun artistProfile(t: Track) = state.value.artists[artistKey(t)] ?: ArtistProfile(artistKey(t), t.artist)
@@ -493,13 +542,13 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
         message(if (state.value.pending > 0) "已保存，等待同步" else "歌单已保存")
     }
     fun deletePlaylist(id: String) = task { withContext(Dispatchers.IO) { repo.deletePlaylist(id) }; refreshLocal(); repo.syncPending(); refreshLocal() }
-    fun loadLyrics(refresh: Boolean) {
+    fun loadLyrics(refresh: Boolean, preferNas: Boolean = false) {
         val track = PlaybackHub.state.value.current ?: return
         lyricJob?.cancel()
         lyricJob = task {
             mutable.update { it.copy(lyricsBusy = true) }
             try {
-                val result = lyricsRepo.load(track, refresh)
+                val result = lyricsRepo.load(track, refresh, preferNas)
                 if (PlaybackHub.state.value.current?.id == track.id) mutable.update { it.copy(lyrics = result) }
             } finally { mutable.update { it.copy(lyricsBusy = false) } }
         }
@@ -521,7 +570,18 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
         try { val result = lyricsRepo.translate(original); if (PlaybackHub.state.value.current?.id == original.songId) mutable.update { it.copy(lyrics = result) } }
         finally { mutable.update { it.copy(lyricsBusy = false) } }
     }
-    fun editLyrics(value: Lyrics) = task { lyricsRepo.save(value); mutable.update { it.copy(lyrics = value) } }
+    fun editLyrics(value: Lyrics) = task {
+        lyricsRepo.save(value)
+        if (PlaybackHub.state.value.current?.id == value.songId) mutable.update { it.copy(lyrics = value) }
+    }
+    fun correctLyrics(original: Lyrics, index: Int, text: String, done: (String?) -> Unit) = task {
+        try {
+            val updated = lyricsRepo.correct(original, index, text)
+            if (PlaybackHub.state.value.current?.id == original.songId) mutable.update { it.copy(lyrics = updated) }
+            done(null)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { done(e.message ?: "校正保存失败，请重试") }
+    }
     fun download(tracks: List<Track>, list: MusicList? = null) = task {
         require(tracks.isNotEmpty()) { "这里还没有可以下载的歌曲" }
         val manager = DownloadUtil.getDownloadManager(getApplication())
@@ -530,25 +590,46 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
         var queued = 0
         for (batch in tracks.chunked(30)) {
             ensureActive(); if (epoch != downloadEpoch) break
-            queued += AccountDownloads.enqueue(getApplication(), repo, batch); delay(20)
+            queued += withContext(Dispatchers.IO) { AccountDownloads.enqueue(getApplication(), repo, batch) }; delay(20)
         }
-        message(if (queued > 0) "已加入 $queued 首${if (Preferences.isDownloadWifiOnly()) "，仅 Wi-Fi 下载" else ""}" else "这些歌曲已下载")
-        watchDownloads(true)
+        message(if (queued > 0) "已加入 $queued 首${if (Preferences.isDownloadWifiOnly()) "，等待非计费网络下载" else ""}" else "这些歌曲已下载")
+        downloadEvents.trySend(Unit)
     }
+    private var showDownloads = false
+    private val downloadEvents = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     fun watchDownloads(enabled: Boolean) {
-        downloadJob?.cancel()
-        if (!enabled) return
+        showDownloads = enabled
+        downloadEvents.trySend(Unit)
+        if (downloadJob?.isActive == true || !repo.configured || frozen || state.value.loading) return
         downloadJob = task {
-            while (isActive) {
-                val list = withContext(Dispatchers.IO) {
-                    val values = mutableListOf<DownloadInfo>()
-                    DownloadUtil.getDownloadManager(getApplication()).downloadIndex.getDownloads().use { cursor ->
-                        while (cursor.moveToNext()) { val d = cursor.download; val track = AccountDownloads.trackId(getApplication(), repo.account, d.request.id); if (track != null) values.add(DownloadInfo(d.request.id, d.percentDownloaded.coerceAtLeast(0f), d.state, d.bytesDownloaded, track)) }
-                    }
-                    values
-                }
-                mutable.update { it.copy(downloads = list) }; delay(1000)
+            val target = repo
+            val manager = DownloadUtil.getDownloadManager(getApplication())
+            val listener = object : DownloadManager.Listener {
+                override fun onDownloadChanged(manager: DownloadManager, download: Download, finalException: Exception?) { downloadEvents.trySend(Unit) }
+                override fun onDownloadRemoved(manager: DownloadManager, download: Download) { downloadEvents.trySend(Unit) }
+                override fun onInitialized(manager: DownloadManager) { downloadEvents.trySend(Unit) }
+                override fun onRequirementsStateChanged(manager: DownloadManager, requirements: Requirements, notMetRequirements: Int) { downloadEvents.trySend(Unit) }
             }
+            manager.addListener(listener)
+            try {
+                while (isActive) {
+                    val list = withContext(Dispatchers.IO) {
+                        val values = mutableListOf<DownloadInfo>()
+                        manager.downloadIndex.getDownloads().use { cursor ->
+                            while (cursor.moveToNext()) {
+                                val d = cursor.download
+                                val track = AccountDownloads.trackId(getApplication(), target.account, d.request.id) ?: continue
+                                values.add(DownloadInfo(d.request.id, d.percentDownloaded.coerceAtLeast(0f), d.state, d.bytesDownloaded, track))
+                            }
+                        }
+                        values
+                    }
+                    mutable.update { it.copy(downloads = list, waitingNetwork = manager.notMetRequirements != 0) }
+                    if (showDownloads && list.any { it.state == Download.STATE_DOWNLOADING }) withTimeoutOrNull(1000) { downloadEvents.receive() }
+                    else downloadEvents.receive()
+                    delay(100)
+                }
+            } finally { manager.removeListener(listener) }
         }
     }
     fun pauseDownload(id: String, paused: Boolean) {

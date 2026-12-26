@@ -43,6 +43,18 @@ import com.eddyizm.tempus.jiayin.playback.*
             supportingContent = { Text(when { !enabled -> "可选辅助恢复，默认关闭"; !automatic -> "需同时开启“被视频打断后自动恢复”"; !authorized -> "需授权通知使用权"; else -> monitor.status }) },
             trailingContent = { Switch(enabled, { if (it) explain = true else prefs.edit().putBoolean("video-resume-compat", false).apply() }) })
         if (enabled && !authorized) TextButton({ runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) } }, Modifier.padding(horizontal = 18.dp)) { Text("开启通知使用权") }
+        val latest = events.indexOfLast { "pause=FOCUS" in it || "pause=HEADSET" in it }
+        if (latest >= 0) {
+            val after = events.drop(latest + 1)
+            val reason = if ("HEADSET" in events[latest]) "耳机断开" else "其他声音打断"
+            val result = when {
+                after.any { "play=accepted" in it } -> "已请求继续播放"
+                after.any { "resume=focus-denied" in it || "resume=blocked-background" in it } -> "恢复受限，可手动播放"
+                after.any { "cancel=" in it || "pause=" in it } -> "已取消自动恢复"
+                else -> "保持暂停"
+            }
+            Text("最近中断 · $reason · $result", Modifier.padding(horizontal = 24.dp))
+        }
         TextButton({ diagnostics = true }, Modifier.padding(horizontal = 18.dp)) { Text("播放恢复诊断") }
     }
     if (explain) AlertDialog(onDismissRequest = { explain = false }, title = { Text("开启 B站恢复兼容模式？") }, text = {

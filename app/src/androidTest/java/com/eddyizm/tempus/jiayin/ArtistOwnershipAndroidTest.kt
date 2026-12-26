@@ -4,8 +4,6 @@ package com.eddyizm.tempus.jiayin
 import android.content.Intent
 import android.graphics.Rect
 import android.os.SystemClock
-import android.view.InputDevice
-import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.lifecycle.ViewModelProvider
@@ -178,7 +176,11 @@ class ArtistOwnershipAndroidTest {
                 input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, android.os.Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "Generated Main") })
                 SystemClock.sleep(500)
                 ins.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                ins.uiAutomation.waitForIdle(500, 5000)
+                scrollToAction("Generated Main · 1 首")
                 click("Generated Main · 1 首")
+                node("归入：Generated Main")
+                scrollToAction("保存个人整理")
                 click("保存个人整理")
                 await { OwnershipRepository(vm.repo).personal().size == 1 }
                 assertEquals(main, OwnershipRepository(vm.repo).effective()["two"])
@@ -188,6 +190,7 @@ class ArtistOwnershipAndroidTest {
                 assertEquals(combo, vm.repo.library().tracks.first { it.id == "two" }.performers().single())
                 val dir = java.io.File(context.getExternalFilesDir(null), "ui-fixture").apply { mkdirs() }
                 ins.uiAutomation.takeScreenshot().also { bitmap -> java.io.File(dir, "ownership.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }; bitmap.recycle() }
+                scrollToAction("选中歌曲恢复默认归属…")
                 click("选中歌曲恢复默认归属…"); node("恢复 1 首歌曲的默认归属？"); click("取消")
                 assertEquals(1, OwnershipRepository(vm.repo).personal().size)
                 click("选中歌曲恢复默认归属…"); click("恢复默认")
@@ -220,7 +223,17 @@ class ArtistOwnershipAndroidTest {
     }
     @androidx.compose.runtime.Composable private fun MaterialThemeForOwnership(content: @androidx.compose.runtime.Composable () -> Unit) { androidx.compose.material3.MaterialTheme(content = content) }
     private fun await(predicate: () -> Boolean) { val end = SystemClock.elapsedRealtime() + 15000; while (!predicate()) { check(SystemClock.elapsedRealtime() < end) { "Timed out" }; SystemClock.sleep(100) } }
+    private fun scrollToAction(label: String) {
+        repeat(5) {
+            val visible = nodes()
+            val target = visible.firstOrNull { it.text?.toString() == label && it.isVisibleToUser }
+            if (target != null && target.refresh() && Rect().also(target::getBoundsInScreen).height() > 20) return
+            visible.filter { it.isScrollable }.maxByOrNull { Rect().also(it::getBoundsInScreen).height() }
+                ?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            SystemClock.sleep(600)
+        }
+    }
     private fun nodes(): List<AccessibilityNodeInfo> { if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache(); val root = ins.uiAutomation.rootInActiveWindow ?: return emptyList(); val all = mutableListOf<AccessibilityNodeInfo>(); fun visit(n: AccessibilityNodeInfo) { all += n; repeat(n.childCount) { n.getChild(it)?.let(::visit) } }; visit(root); return all }
     private fun node(label: String): AccessibilityNodeInfo { repeat(60) { nodes().firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }?.let { return it }; SystemClock.sleep(100) }; error("Missing $label: ${nodes().mapNotNull { it.text ?: it.contentDescription }}") }
-    private fun click(label: String) { val r = Rect().also(node(label)::getBoundsInScreen); val start = SystemClock.uptimeMillis(); for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) { val e = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, r.centerX().toFloat(), r.centerY().toFloat(), 0); e.source = InputDevice.SOURCE_TOUCHSCREEN; ins.uiAutomation.injectInputEvent(e, true); e.recycle() }; SystemClock.sleep(400) }
+    private fun click(label: String) = EditorTouch.click(label)
 }

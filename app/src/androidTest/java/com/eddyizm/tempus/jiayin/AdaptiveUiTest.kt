@@ -108,7 +108,10 @@ class AdaptiveUiTest {
                 assertTrue(nodes().any { it.contentDescription?.contains("歌词区域") == true })
                 click("收起播放器")
                 click("曲库"); click("歌手"); shot("artists")
-                click("字母"); assertNotNull(find("选择字母")); shot("letter-picker"); click("取消")
+                val sections = vm.state.value.index.artists.map { it.section }.distinct()
+                if (sections.size > 1) {
+                    click("字母"); assertNotNull(find("选择字母")); shot("letter-picker"); click("取消")
+                } else assertNull(find("字母快速定位"))
                 click("文件夹"); shot("folders")
                 click("搜索当前曲库分类")
                 scrollTo("搜索关键词")
@@ -118,14 +121,14 @@ class AdaptiveUiTest {
                 delay(500); shot("search-keyboard")
                 withTimeout(5000) { while (vm.search.value.busy) delay(50) }
                 val firstHit = vm.search.value.hits.firstOrNull()
-                fingerScrollTo(if (firstHit == null) "当前范围没有找到" else "搜索结果：${firstHit.kind}:${firstHit.id}")
+                fingerScrollTo(if (firstHit == null) "当前范围没有找到" else "搜索结果：" + firstHit.kind.label + "，" + firstHit.title + "，" + firstHit.subtitle)
                 shot("search-results-touch")
                 click("取消")
                 click("我的"); click("下载与离线"); shot("downloads")
                 click("批量管理"); scrollTo("删除全部"); shot("bulk-downloads")
                 back(); repeat(5) { nodes().filter { it.isScrollable }.forEach { it.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) }; SystemClock.sleep(200) }; click("设置"); click("音乐服务器 · 切换与退出"); shot("servers")
                 click("添加服务器"); shot("server-dialog")
-                scrollTo("仅保存"); scrollTo("保存并切换"); click("取消")
+                scrollTo("保存"); scrollTo("保存并切换"); click("取消")
                 val after = PlaybackHub.state.value
                 assertEquals("Layout/navigation replaced the queue", queue, after.queue)
                 assertFalse("Layout/navigation resumed music", after.playing)

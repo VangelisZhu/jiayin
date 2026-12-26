@@ -43,14 +43,22 @@ import kotlinx.coroutines.launch
 import sh.calvin.reorderable.*
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-@Composable fun MiniPlayer(state: PlaybackState, open: () -> Unit, toggle: () -> Unit, queue: () -> Unit, visible: Boolean = true) {
+@Composable fun MiniPlayer(state: PlaybackState, open: () -> Unit, toggle: () -> Unit, queue: () -> Unit, visible: Boolean = true, compact: Boolean = false) {
     val t = state.current ?: return
+    if (compact) {
+        Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(t.title, Modifier.weight(1f).semantics { contentDescription = "迷你唱片" }.clickable(onClick = open).padding(vertical = 10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            IconAction(if (state.wantsPlay) R.drawable.ic_pause else R.drawable.ic_play, if (state.wantsPlay) "暂停" else "继续播放", action = toggle)
+            IconAction(R.drawable.ic_queue, "播放队列", action = queue)
+        }
+        return
+    }
     val visual = coverVisual(t.cover)
     val dark = MaterialTheme.colorScheme.background.luminance() < .5f
     val foreground = MaterialTheme.colorScheme.onSurface
     val repo = com.eddyizm.tempus.jiayin.data.JiayinRepository.get(androidx.compose.ui.platform.LocalContext.current)
     val reduced = animationsReduced()
-    val progress = (state.queue.positionMs.toFloat() / (t.duration * 1000f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+    val progress = if (state.durationMs > 0) (state.queue.positionMs.toFloat() / state.durationMs).coerceIn(0f, 1f) else 0f
     Box(Modifier.fillMaxWidth().padding(horizontal = LocalPhoneLayout.current.gutter, vertical = 8.dp).height(LocalPhoneLayout.current.miniHeight)) {
         Surface(onClick = open, modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(30.dp),
             color = if (dark) Color(0xFF28312D) else Color.White, shadowElevation = 3.dp) {
@@ -61,7 +69,7 @@ import sh.calvin.reorderable.*
                         drawCircle(foreground.copy(alpha = .14f), style = Stroke(1.5.dp.toPx()))
                         drawArc(foreground.copy(alpha = .8f), -90f, progress * 360, false, style = Stroke(1.5.dp.toPx()))
                     }
-                    IconButton(onClick = toggle) { Icon(androidx.compose.ui.res.painterResource(if (state.playing) R.drawable.ic_pause else R.drawable.ic_play), if (state.playing) "暂停" else "继续播放", Modifier.size(20.dp)) }
+                    IconButton(onClick = toggle) { Icon(androidx.compose.ui.res.painterResource(if (state.wantsPlay) R.drawable.ic_pause else R.drawable.ic_play), if (state.wantsPlay) "暂停" else "继续播放", Modifier.size(20.dp)) }
                 }
                 IconAction(R.drawable.ic_queue, "播放队列", action = queue)
             }
@@ -79,8 +87,8 @@ import sh.calvin.reorderable.*
     val lyricFollow = rememberSaveable(playback.current?.id) { mutableStateOf(true) }
     var queue by rememberSaveable { mutableStateOf(false) }
     var timer by remember { mutableStateOf(false) }
-    var matching by remember { mutableStateOf(false) }
-    var correction by remember { mutableStateOf<LyricLine?>(null) }
+    var matching by remember(playback.current?.id) { mutableStateOf(false) }
+    var correction by remember { mutableStateOf<Lyrics?>(null) }
     var correctionIndex by remember { mutableIntStateOf(-1) }
     var rotate by remember { mutableStateOf(vm.repo.settings.getBoolean("rotate", true)) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -90,7 +98,8 @@ import sh.calvin.reorderable.*
         lifecycle.addObserver(observer); onDispose { lifecycle.removeObserver(observer) }
     }
     val reduced = animationsReduced()
-    val t = ui.library.tracks.find { it.id == playback.current?.id } ?: playback.current
+    val t = ui.index.tracks[playback.current?.id] ?: playback.current
+    var tip by remember { mutableStateOf(!vm.repo.settings.getBoolean("lyrics-tip-seen", false)) }
     val actual = t
     val visual = coverVisual(t?.cover.orEmpty())
     val foreground = if (dark) Color(0xFFF2F5F1) else Color(0xFF202A28)
@@ -106,8 +115,13 @@ import sh.calvin.reorderable.*
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconAction(R.drawable.ic_expand_more, "收起播放器", action = close)
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(if (lyrics) "歌词" else "正在播放", fontSize = 12.sp, color = foreground.copy(alpha = .7f))
-                        Text(playback.queue.source, fontSize = 11.sp, color = foreground.copy(alpha = .6f), modifier = Modifier.padding(top = 4.dp), maxLines = 1)
+                        if (lyrics && tip) {
+                            Text("轻点返回 · 长按 3 秒再拖动跳转  ×", Modifier.clickable(onClickLabel = "关闭歌词手势提示") {
+                                tip = false
+                                vm.repo.settings.edit().putBoolean("lyrics-tip-seen", true).apply()
+                            }, fontSize = 11.sp, maxLines = 2, color = foreground)
+                        } else Text(if (lyrics) "歌词" else "正在播放", fontSize = 12.sp, color = foreground.copy(alpha = .7f))
+                        Text(if (playback.sleepUntil > 0) "定时 · " + ((playback.sleepUntil - System.currentTimeMillis()).coerceAtLeast(0) + 59999) / 60000 + " 分钟" else playback.queue.source, fontSize = 11.sp, color = foreground.copy(alpha = .6f), modifier = Modifier.padding(top = 4.dp), maxLines = 1)
                     }
                     IconAction(R.drawable.ic_timer, "睡眠定时") { timer = true }
                     IconAction(R.drawable.ic_audio_effects, "音效与耳机") { audioEffects = true }
@@ -118,7 +132,7 @@ import sh.calvin.reorderable.*
                     BoxWithConstraints(Modifier.fillMaxSize()) {
                         val showHint = maxHeight >= 300.dp
                         val recordSize = minOf(maxWidth - 28.dp, maxHeight - if (showHint) 44.dp else 8.dp, 390.dp).coerceAtLeast(64.dp)
-                        if (lyrics) LyricsPanel(ui, playback, vm, foreground, reduced, { matching = true }, { i, line -> correctionIndex = i; correction = line }, { lyrics = false }, lyricScroll, lyricFollow)
+                        if (lyrics) LyricsPanel(ui, playback, vm, foreground, reduced, { matching = true }, { i, _ -> correctionIndex = i; correction = ui.lyrics?.takeIf { it.songId == t.id } }, { lyrics = false }, lyricScroll, lyricFollow)
                         else Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                             Vinyl(visual, playback.playing, resumed && rotate, reduced, Modifier.size(recordSize).semantics { contentDescription = "打开歌词" }.clickable { lyrics = true })
                             if (showHint) Text("轻点唱片，查看歌词", Modifier.clickable { lyrics = true }.padding(12.dp), fontSize = 11.sp, color = foreground.copy(alpha = .75f))
@@ -141,18 +155,38 @@ import sh.calvin.reorderable.*
                         IconAction(R.drawable.ic_shuffle, if (playback.queue.shuffled) "关闭随机" else "开启随机", tint = if (playback.queue.shuffled) foreground else foreground.copy(alpha = .45f)) { vm.command("shuffle") }
                         IconAction(R.drawable.ic_skip_previous, "上一首", tint = foreground) { vm.command("previous") }
                         IconButton({ vm.command("toggle") }, Modifier.size(if (compact) 56.dp else 72.dp).background(foreground, CircleShape)) {
-                            if (playback.buffering) CircularProgressIndicator(Modifier.size(32.dp), color = if (dark) Color(0xFF27322D) else Color(0xFFE7EEEA), strokeWidth = 2.dp)
-                            else AppIcon(if (playback.playing) R.drawable.ic_pause else R.drawable.ic_play, if (playback.playing) "暂停" else "继续播放", Modifier.size(34.dp), if (dark) Color(0xFF27322D) else Color(0xFFE7EEEA))
+                            if (playback.buffering) CircularProgressIndicator(Modifier.size(44.dp), color = if (dark) Color(0xFF27322D) else Color(0xFFE7EEEA), strokeWidth = 2.dp)
+                            AppIcon(if (playback.wantsPlay) R.drawable.ic_pause else R.drawable.ic_play, if (playback.wantsPlay) "暂停" else "继续播放", Modifier.size(34.dp), if (dark) Color(0xFF27322D) else Color(0xFFE7EEEA))
                         }
                         IconAction(R.drawable.ic_skip_next, "下一首", tint = foreground) { vm.command("next") }
-                        IconAction(if (playback.queue.repeat == 1) R.drawable.ic_repeat_one else R.drawable.ic_repeat, when (playback.queue.repeat) { 1 -> "单曲循环"; 2 -> "列表循环"; else -> "顺序播放" }, tint = if (playback.queue.repeat != 0) foreground else foreground.copy(alpha = .45f)) { vm.command("repeat") }
+                        IconAction(if (playback.queue.repeat == 1) R.drawable.ic_repeat_one else R.drawable.ic_repeat, when (playback.queue.repeat) { 1 -> "单曲循环"; 2 -> "列表循环"; else -> "顺序播放" }, tint = if (playback.queue.repeat != 0) foreground else foreground.copy(alpha = .45f)) {
+                            val active = playback.queue
+                            val mode = active.copy(repeat = (active.repeat + 1) % 3, discovery = null)
+                            vm.command("repeat")
+                            android.widget.Toast.makeText(vm.getApplication<android.app.Application>(), mode.modeLabel() + if (active.discovery?.enabled == true) " · 已关闭无限续播" else "", android.widget.Toast.LENGTH_SHORT).show()
+                        }
                     }
                     FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (compact) 0.dp else 8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                         TextButton({ lyrics = !lyrics }) { Text(if (lyrics) "唱片" else "歌词", color = foreground, fontSize = 13.sp) }
                         TextButton({ queue = true }) { AppIcon(R.drawable.ic_queue, "队列", tint = foreground); Spacer(Modifier.width(6.dp)); Text("队列", color = foreground, fontSize = 13.sp) }
                         TextButton({ addToPlaylist(t) }) { AppIcon(R.drawable.ic_playlist_add, "加入歌单", tint = foreground) }
-                        TextButton({ vm.download(listOf(t)) }) { AppIcon(R.drawable.ic_download, "下载", tint = foreground) }
-                        TextButton({ information(actual ?: t) }, Modifier.heightIn(min = 48.dp)) { AppIcon(R.drawable.ic_info_stream, "歌曲信息", tint = foreground); Spacer(Modifier.width(4.dp)); Text("歌曲信息", color = foreground) }
+                        val task = ui.downloads.firstOrNull { it.trackId == t.id }
+                        val label = task?.label(ui.waitingNetwork) ?: "下载"
+                        TextButton({
+                            when (task?.state) {
+                                null, androidx.media3.exoplayer.offline.Download.STATE_FAILED -> vm.download(listOf(t))
+                                androidx.media3.exoplayer.offline.Download.STATE_STOPPED -> vm.pauseDownload(task.id, false)
+                                else -> vm.pauseDownload(task.id, true)
+                            }
+                        }, enabled = task == null || task.interactive()) {
+                            if (task == null) AppIcon(R.drawable.ic_download, "下载", tint = foreground)
+                            else Text(label, fontSize = 11.sp, maxLines = 2, color = foreground)
+                        }
+                        if (compact || LocalPhoneLayout.current.width < 420.dp) {
+                            IconAction(R.drawable.ic_info_stream, "歌曲信息", tint = foreground) { information(actual ?: t) }
+                        } else {
+                            TextButton({ information(actual ?: t) }, Modifier.heightIn(min = 48.dp)) { AppIcon(R.drawable.ic_info_stream, "歌曲信息", tint = foreground); Spacer(Modifier.width(4.dp)); Text("歌曲信息", color = foreground) }
+                        }
                     }
                     })
                 }
@@ -166,37 +200,55 @@ import sh.calvin.reorderable.*
         }
     }, confirmButton = { TextButton({ timer = false }) { Text("返回") } })
     if (matching) LyricMatchDialog(ui, vm) { matching = false }
-    correction?.let { line ->
-        var value by remember(line) { mutableStateOf(line.translation.orEmpty()) }
-        AlertDialog(onDismissRequest = { correction = null }, title = { Text("校正译文") }, text = { Column { Text(line.original); OutlinedTextField(value, { value = it }, Modifier.padding(top = 16.dp).fillMaxWidth(), label = { Text("简体中文译文") }, minLines = 2) } }, confirmButton = { TextButton({ ui.lyrics?.let { l -> vm.editLyrics(l.copy(lines = l.lines.mapIndexed { i, old -> if (i == correctionIndex) old.copy(translation = value, translationInvalid = false) else old })) }; correction = null }) { Text("保存") } }, dismissButton = { TextButton({ correction = null }) { Text("取消") } })
+    correction?.let { original ->
+        val line = original.lines.getOrNull(correctionIndex) ?: return@let
+        var value by remember(original, correctionIndex) { mutableStateOf(line.translation.orEmpty()) }
+        var failure by remember(original) { mutableStateOf<String?>(null) }
+        var saving by remember(original) { mutableStateOf(false) }
+        AlertDialog(onDismissRequest = { if (!saving) correction = null }, title = { Text("校正译文") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(ui.index.tracks[original.songId]?.title.orEmpty() + " · 仅保存到本机", color = MaterialTheme.colorScheme.primary)
+                if (original.songId != playback.current?.id) Text("播放已切换，校正仍将保存到上面这首歌")
+                Text(line.original)
+                OutlinedTextField(value, { value = it }, Modifier.padding(top = 16.dp).fillMaxWidth(), enabled = !saving, label = { Text("简体中文译文") }, minLines = 2)
+                failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        }, confirmButton = { TextButton({
+            saving = true
+            vm.correctLyrics(original, correctionIndex, value) { error ->
+                saving = false
+                failure = error
+                if (error == null) correction = null
+            }
+        }, enabled = !saving) { Text("保存") } }, dismissButton = { TextButton({ correction = null }, enabled = !saving) { Text("取消") } })
     }
 }
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable fun PlayerProgress(playback: PlaybackState, vm: JiayinViewModel, foreground: Color) {
-    val duration = ((playback.current?.duration ?: 0) * 1000L).coerceAtLeast(1)
+    val duration = playback.durationMs
     var seeking by remember(playback.current?.id) { mutableStateOf(false) }
     var value by remember(playback.current?.id) { mutableFloatStateOf(0f) }
     Column(Modifier.padding(horizontal = 28.dp)) {
-        Slider(if (seeking) value else (playback.queue.positionMs.toFloat() / duration).coerceIn(0f, 1f), { value = it; seeking = true }, onValueChangeFinished = { vm.command("seek") { putLong("position", (value * duration).toLong()) }; seeking = false }, modifier = Modifier.fillMaxWidth().height(48.dp),
+        Slider(if (duration <= 0) 0f else if (seeking) value else (playback.queue.positionMs.toFloat() / duration).coerceIn(0f, 1f), { value = it; seeking = true }, enabled = duration > 0 && playback.seekable, onValueChangeFinished = { if (duration > 0 && playback.seekable) vm.command("seek") { putLong("position", (value * duration).toLong()) }; seeking = false }, modifier = Modifier.fillMaxWidth().height(48.dp),
             thumb = { Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) { Box(Modifier.size(10.dp).background(foreground, CircleShape)) } },
             track = { slider -> Canvas(Modifier.fillMaxWidth().height(16.dp)) {
                 val y = size.height / 2
                 drawLine(foreground.copy(alpha = .15f), Offset(0f, y), Offset(size.width, y), 3.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round)
                 drawLine(foreground.copy(alpha = .8f), Offset(0f, y), Offset(size.width * slider.value.coerceIn(0f, 1f), y), 3.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round)
             } })
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) { Text(timeLabel(if (seeking) (value * duration).toLong() else playback.queue.positionMs), fontSize = 11.sp, color = foreground.copy(alpha = .65f)); Text(timeLabel(duration), fontSize = 11.sp, color = foreground.copy(alpha = .65f)) }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) { Text(timeLabel(if (seeking) (value * duration).toLong() else playback.queue.positionMs), fontSize = 11.sp, color = foreground.copy(alpha = .65f)); Text(if (duration > 0) timeLabel(duration) else "--:--", fontSize = 11.sp, color = foreground.copy(alpha = .65f)) }
     }
 }
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable fun LyricsPanel(ui: HomeState, playback: PlaybackState, vm: JiayinViewModel, color: Color, reduced: Boolean, match: () -> Unit, edit: (Int, LyricLine) -> Unit, showRecord: () -> Unit = {}, scroll: LazyListState = rememberLazyListState(), followState: MutableState<Boolean> = remember { mutableStateOf(true) }) {
-    val lyrics = ui.lyrics
+    val lyrics = ui.lyrics?.takeIf { it.songId == playback.current?.id }
     var bilingual by rememberSaveable(playback.current?.id) { mutableStateOf(true) }
     var follow by followState
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var armed by remember(playback.current?.id) { mutableStateOf(false) }
     var target by remember(playback.current?.id) { mutableIntStateOf(-1) }
-    var seekConfirmation by remember { mutableIntStateOf(-1) }
+    var seekConfirmation by remember(playback.current?.id) { mutableIntStateOf(-1) }
     val toggle by rememberUpdatedState(showRecord)
     val display = remember(lyrics) { lyrics?.let { LyricRepairPolicy.display(it) } }
     val damaged = display?.issue != null
@@ -265,21 +317,24 @@ import sh.calvin.reorderable.*
                                 if (event.changes.size != 1) break
                                 if ((change.position - start).getDistance() > viewConfiguration.touchSlop) dragged = true
                                 val y = change.position.y.toInt()
-                                target = scroll.layoutInfo.visibleItemsInfo.firstOrNull { y >= it.offset && y < it.offset + it.size }?.index ?: -1
+                                // Pointer coordinates include the leading content padding. Lazy item offsets do not.
+                                val layout = scroll.layoutInfo
+                                val itemY = y + layout.viewportStartOffset
+                                target = layout.visibleItemsInfo.firstOrNull { itemY >= it.offset && itemY < it.offset + it.size }?.index ?: -1
                                 event.changes.forEach { it.consume() }
                                 if (!change.pressed) {
                                     if (dragged) lines.getOrNull(target)?.timeMs?.let { time -> vm.command("seek") { putLong("position", (time - (lyrics?.offsetMs ?: 0)).coerceAtLeast(0)) } }
                                     follow = true
                                     break
                                 }
-                                val edge = 48.dp.toPx()
-                                if (y < edge) scope.launch { scroll.scrollBy(-20f) }
-                                else if (y > size.height - edge) scope.launch { scroll.scrollBy(20f) }
+                                // A visible lyric near the edge must not move away from the finger.
+                                if (dragged && y < 0) scope.launch { scroll.scrollBy(-20f) }
+                                else if (dragged && y >= size.height) scope.launch { scroll.scrollBy(20f) }
                             }
                         } finally { armed = false; target = -1 }
                     }
                 }
-            }, contentPadding = PaddingValues(horizontal = 32.dp, vertical = 40.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            }, contentPadding = PaddingValues(horizontal = 32.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 itemsIndexed(lines, key = { i, _ -> i }) { i, line ->
                     val alpha by androidx.compose.animation.core.animateFloatAsState(if (i == current) 1f else .76f, tween(if (reduced) 0 else 250), label = "lyric highlight")
                     Column(Modifier.fillMaxWidth().background(if (armed && target == i) color.copy(alpha = .12f) else Color.Transparent, RoundedCornerShape(8.dp)).semantics { customActions = listOf(CustomAccessibilityAction("跳转到这句歌词") { seekConfirmation = i; true }, CustomAccessibilityAction("校正译文") { edit(i, line); true }) }) {
@@ -288,9 +343,11 @@ import sh.calvin.reorderable.*
                     }
                 }
             }
-            if (armed) Text("松手跳转到选中的歌词", Modifier.align(Alignment.CenterHorizontally), color = color, fontSize = 11.sp)
-            if (!follow && !armed) TextButton({ follow = true; scope.launch { scroll.animateScrollToItem(current, -(scroll.layoutInfo.viewportEndOffset / 3)) } }, Modifier.align(Alignment.CenterHorizontally)) { Text("回到当前", color = color) }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            // Keep the lyric viewport still while the finger is down.
+            if (armed) Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
+                Text("松手跳转到选中的歌词", color = color, fontSize = 11.sp)
+            } else if (!follow) TextButton({ follow = true; scope.launch { scroll.animateScrollToItem(current, -(scroll.layoutInfo.viewportEndOffset / 3)) } }, Modifier.align(Alignment.CenterHorizontally)) { Text("回到当前", color = color) }
+            else Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton({ lyrics?.let { vm.editLyrics(it.copy(offsetMs = it.offsetMs - 500)) } }) { Text("慢 0.5s", color = color, fontSize = 10.sp) }
                 TextButton({ lines.getOrNull(current)?.let { edit(current, it) } }) { Text(if (lyrics?.machine == true) "机器翻译 · 校正" else "校正译文", fontSize = 10.sp, color = color.copy(alpha = .7f)) }
                 TextButton({ lyrics?.let { vm.editLyrics(it.copy(offsetMs = it.offsetMs + 500)) } }) { Text("快 0.5s", color = color, fontSize = 10.sp) }
@@ -304,10 +361,10 @@ import sh.calvin.reorderable.*
     val current by com.eddyizm.tempus.jiayin.playback.PlaybackHub.state.collectAsState()
     var query by remember { mutableStateOf(current.current?.let { LyricRepairPolicy.query(it) }.orEmpty()) }
     AlertDialog(onDismissRequest = close, title = { Text("匹配歌词") }, text = {
-        Column { Text("搜索会把歌曲名和歌手发给 LRCLIB；请选择版本与时长接近的结果。", fontSize = 12.sp)
+        Column { Text(current.current?.title.orEmpty() + " · 匹配结果仅保存到本机"); Text("搜索会把歌曲名和歌手发给 LRCLIB；请选择版本与时长接近的结果。", fontSize = 12.sp)
             OutlinedTextField(query, { query = it }, Modifier.padding(top = 14.dp), label = { Text("歌曲和歌手") })
             TextButton({ vm.searchLyrics(query) }, enabled = !ui.lyricsBusy) { Text(if (ui.lyricsBusy) "正在搜索…" else "搜索") }
-            TextButton({ vm.loadLyrics(true); close() }) { Text("重新读取 NAS 歌词") }
+            TextButton({ vm.loadLyrics(true, preferNas = true); close() }, enabled = !ui.lyricsBusy) { Text("重新读取并使用 NAS 歌词") }
             LazyColumn(Modifier.heightIn(max = 280.dp)) { items(ui.lyricMatches, key = { it.id }) { match -> ListItem(headlineContent = { Text(match.title) }, supportingContent = { Text("${match.artist} · ${timeLabel(match.duration * 1000L)} · ${if (match.synced != null) "逐行歌词" else "纯文本"}\n${match.album}") }, modifier = Modifier.clickable { vm.selectLyrics(match); close() }) } }
         }
     }, confirmButton = { TextButton(close) { Text("返回") } })
@@ -316,6 +373,9 @@ import sh.calvin.reorderable.*
 @Composable fun QueueSheet(ui: HomeState, playback: PlaybackState, vm: JiayinViewModel, close: () -> Unit) {
     val scroll = rememberLazyListState()
     var entries by remember { mutableStateOf(playback.queue.entries) }
+    var removed by remember { mutableStateOf<QueueEntry?>(null) }
+    val queueScope = rememberCoroutineScope()
+    LaunchedEffect(removed) { if (removed != null) { kotlinx.coroutines.delay(6000); removed = null } }
     var dragging by remember { mutableStateOf(false) }
     val byId = remember(ui.library.tracks) { ui.library.tracks.associateBy { it.id } }
     LaunchedEffect(playback.queue.entries) { if (!dragging) entries = playback.queue.entries }
@@ -324,15 +384,21 @@ import sh.calvin.reorderable.*
         val a = entries.indexOfFirst { it.key == from.key }; val b = entries.indexOfFirst { it.key == to.key }
         if (a >= 0 && b >= 0) entries = entries.toMutableList().apply { add(b, removeAt(a)) }
     }
-    ModalBottomSheet(onDismissRequest = close) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.83f)) {
+    ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.9f).navigationBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) { Text("播放队列", fontSize = 24.sp, fontWeight = FontWeight.SemiBold); Text("${entries.size} 首 · ${if (playback.queue.shuffled) "随机播放" else "顺序播放"}", fontSize = 12.sp) }
+                Column(Modifier.weight(1f)) { Text("播放队列", Modifier.clickable { queueScope.launch { if (entries.isNotEmpty()) scroll.scrollToItem(playback.queue.index.coerceIn(entries.indices)) } }, fontSize = 22.sp, fontWeight = FontWeight.SemiBold); Text(playback.queue.modeLabel() + " · 第 " + (playback.queue.index + 1).coerceAtMost(entries.size) + " / " + entries.size + " 首", fontSize = 12.sp) }
                 TextButton({ vm.command("reshuffle") }) { Text("重新随机") }
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("无限续播", Modifier.weight(1f))
                 Switch(playback.queue.discovery?.enabled == true, { enabled -> vm.command("discovery") { putBoolean("enabled", enabled) } })
+            }
+            removed?.takeIf { old -> entries.none { it.key == old.key } }?.let { old ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("仅从本次队列移除", Modifier.weight(1f), fontSize = 13.sp)
+                    TextButton({ vm.command("undo-remove") { putString("key", old.key) }; removed = null }) { Text("撤销") }
+                }
             }
             playback.discoveryNotice?.let { Text(it, Modifier.padding(horizontal = 24.dp, vertical = 6.dp), fontSize = 12.sp) }
             LazyColumn(state = scroll, contentPadding = PaddingValues(bottom = 30.dp)) {
@@ -347,7 +413,7 @@ import sh.calvin.reorderable.*
                                     Text(t?.title ?: "歌曲不可用", fontSize = 14.sp, color = if (entry.key == playback.queue.current?.key) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(t?.artist.orEmpty(), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                IconAction(R.drawable.ic_close, "移除") { vm.command("remove") { putInt("index", playback.queue.entries.indexOfFirst { it.key == entry.key }) } }
+                                IconAction(R.drawable.ic_close, "移除") { removed = entry; vm.command("remove") { putString("key", entry.key) } }
                                 IconButton({}, Modifier.draggableHandle(onDragStarted = { dragging = true }, onDragStopped = {
                                     dragging = false; vm.command("reorder") { putStringArrayList("keys", ArrayList(entries.map { it.key })) }
                                 })) { AppIcon(R.drawable.ic_drag_handle, "拖动调整顺序") }

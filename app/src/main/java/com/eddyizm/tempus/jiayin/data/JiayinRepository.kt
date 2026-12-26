@@ -233,8 +233,10 @@ class JiayinRepository(val context: Context, private val fixedSession: AccountSe
     } }
     @Synchronized fun favorite(track: Track) {
         database.runInTransaction {
-            val lib = library(); saveLibrary(lib.copy(tracks = lib.tracks.map { if (it.id == track.id) it.copy(starred = !track.starred) else it }))
-            enqueue(if (track.starred) "unstar" else "star", one("id", track.id))
+            val lib = library()
+            val old = lib.tracks.firstOrNull { it.id == track.id } ?: return@runInTransaction
+            saveLibrary(lib.copy(tracks = lib.tracks.map { if (it.id == track.id) it.copy(starred = !old.starred) else it }))
+            enqueue(if (old.starred) "unstar" else "star", one("id", track.id))
         }
     }
     @Synchronized fun favoriteArtist(profile: ArtistProfile) {

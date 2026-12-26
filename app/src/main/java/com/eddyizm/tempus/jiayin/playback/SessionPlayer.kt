@@ -6,7 +6,7 @@ import androidx.media3.exoplayer.source.ForwardingTimeline
 import com.google.common.util.concurrent.ListenableFuture
 
 data class SessionPosition(val durations: List<Long>, val serverSeek: List<Boolean>, val offset: Long,
-    val pending: Long? = null, val discovery: Boolean = false)
+    val pending: Long? = null, val discovery: Boolean = false, val previous: Boolean = false)
 
 /** One state and command adapter for both platform/legacy and Media3 controllers. */
 class SessionPlayer(delegate: Player, private val position: () -> SessionPosition,
@@ -38,6 +38,7 @@ class SessionPlayer(delegate: Player, private val position: () -> SessionPositio
         val commands = base.availableCommands.buildUpon()
         if (seekable) commands.add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
         else commands.remove(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM).remove(Player.COMMAND_SEEK_BACK).remove(Player.COMMAND_SEEK_FORWARD)
+        if (s.previous) commands.add(Player.COMMAND_SEEK_TO_PREVIOUS).add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
         if (s.discovery) commands.add(Player.COMMAND_SEEK_TO_NEXT).add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
         val b = base.buildUpon().setAvailableCommands(commands.build())
             .setPlaylist(timeline, base.currentTracks, base.currentMetadata)

@@ -11,6 +11,17 @@ class LibraryIndexTest {
     }
     private fun song(id: String, path: String, artist: String = "a", name: String = "Song $id", artistName: String = artist) = Track(id, name, artistName, "Album $artist", "album-$artist", artist, path = path)
     private fun index(songs: List<Track>, profiles: List<ArtistProfile> = emptyList(), rules: List<PathRegionRule> = emptyList(), playlists: List<MusicList> = emptyList()) = LibraryIndex.build(Library(songs, playlists), profiles.associateBy { it.id }, rules, order)
+    @Test fun searchMetadataAndMembershipSurviveLocalEdits() {
+        val a = Track("1", "Test", artist = "Artist", album = "Album", genre = "Rock")
+        val index = index(listOf(a))
+        val changed = index.withEdits(Library(listOf(a.copy(starred = true)), listOf(MusicList("p", "Work", listOf("1")))))!!
+        val result = changed.documents.first { it.kind == SearchKind.SONGS }
+        assertEquals("Artist · Album", result.subtitle)
+        assertTrue(result.textKey.contains("rock"))
+        assertTrue(changed.artists.single().tracks.single().starred)
+        assertEquals("Work", changed.documents.first { it.kind == SearchKind.PLAYLISTS }.title)
+        assertNull(index.withEdits(Library(listOf(a.copy(artist = "Other")))))
+    }
     @Test fun hierarchyKeepsDirectSongsSeparateFromDescendants() {
         val i = index(listOf(song("1", "music/a.wav"), song("2", "music/Pop/b.wav"), song("3", "music/Pop/Album/c.wav")))
         assertEquals(listOf("1"), i.folders.getValue("music").directTracks)

@@ -20,7 +20,12 @@ class AccountPreloader(private val context: Context, private val repo: JiayinRep
     private var target: List<String> = emptyList()
     fun preload(player: Player) {
         if (repo.offline || !repo.currentSession()) return
-        val count = if ((context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered) 1 else 2
+        val mobile = (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered
+        if (player.repeatMode == Player.REPEAT_MODE_ONE || (mobile && !repo.settings.getBoolean("mobile-preload", true))) {
+            writer?.cancel(); job?.cancel(); target = emptyList()
+            return
+        }
+        val count = if (mobile) 1 else 2
         val upcoming = (player.currentMediaItemIndex + 1..(player.currentMediaItemIndex + count).coerceAtMost(player.mediaItemCount - 1))
             .map { player.getMediaItemAt(it) }.filter { it.localConfiguration?.uri?.scheme == "jiayin-stream" }
         val keys = upcoming.map { it.localConfiguration!!.customCacheKey.orEmpty() }

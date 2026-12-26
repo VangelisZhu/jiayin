@@ -83,7 +83,8 @@ class ManagerCorrections(private val repo: JiayinRepository) {
             check(repo.currentSession()) { "账户已切换" }
             updates.forEach { row ->
                 repo.put("manager-metadata", row.str("id"), SharedCorrection(row.str("id"), row.getAsJsonObject("metadata").toString(), row.str("revision"), row.str("cover_art"), row.getAsJsonObject("refs")?.toString()))
-                repo.dao.delete(repo.account, "lyrics", row.str("id"))
+                // Revalidate online, retaining the last good text and calibration offline.
+                repo.put("lyrics-processing", row.str("id"), -1)
             }
             val metadata = repo.list("manager-metadata", SharedCorrection::class.java).associateBy { it.id }
             val library = repo.library()
