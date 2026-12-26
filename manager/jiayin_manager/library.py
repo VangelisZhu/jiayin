@@ -14,10 +14,15 @@ from .files import EXTENSIONS, audio_hash, broken, read_metadata, safe_path, sha
 from .models import checked_values
 from .store import stamp
 from .catalog import file_stamp, inspect_file, release_key
+from .files import check_lyric_owner, sidecars
 
 
 def uid():
     return uuid.uuid4().hex
+
+
+class PlaybackWait(Exception):
+    pass
 
 
 class LibraryManager:
@@ -28,27 +33,56 @@ class LibraryManager:
             raise ValueError("音乐与后台数据目录必须独立")
         self.operation = threading.RLock()
         self.worker = threading.Lock()
+        self.playback_gate = threading.RLock()
+        # A legacy draft without an application cannot be attributed safely.
+        for draft in store.documents("change", "json_extract(body,'$.status')='draft'"):
+            if not draft.get("correction_id") and not draft.get("origin_version"):
+                store.put("change", draft["id"], {**draft, "status": "legacy_review"})
         self._findings_lock = threading.Lock()
         self._findings_cache = None
         self._findings_revision = -1
         self._findings_expires = 0
         # Interrupted operations remain paused until explicitly resumed. Reconcile journal first.
         for job in store.all("job"):
-            if job["status"] == "running":
-                job["status"] = "paused"
-                store.put("job", job["id"], job)
+            if job["status"] not in {"running", "queued", "waiting_playback"}:
+                continue
+            # A crash can occur after file+change commit but before job progress.
+            for cid in job["ids"]:
+                c = store.get("change", cid, {})
+                version = c.get("file_version")
+                if version and c.get("status") == ("undone" if job["undo"] else "applied"):
+                    row = store.get("track", c["file_id"], {})
+                    if all(row.get(k) == v for k, v in version.items()):
+                        job.setdefault("versions", {})[c["file_id"]] = version
+                        job["results"][cid] = {"ok": True}
+            done = all(job["results"].get(cid, {}).get("ok") for cid in job["ids"])
+            job.update(status="awaiting_scan" if done else "paused",
+                       stage="等待扫描与核对" if done else "服务重启，已暂停")
+            store.put("job", job["id"], job)
 
     def track(self, file_id):
         row = self.store.get("track", file_id)
         if not row or row.get("missing"):
             raise ValueError("曲目不存在或文件已丢失，请重新体检")
+        if row.get("read_error"):
+            raise ValueError("文件暂时不可读，请恢复挂载后重新体检")
         return row
+
+    def occupied(self, changes):
+        ids = {self.track(c["file_id"]).get("server_id") for c in changes} - {None, ""}
+        return sum(lease["expires"] > stamp() and bool(ids.intersection(lease["ids"]))
+                   for lease in self.store.all("playback-lease"))
+
+    def check_idle(self, changes):
+        if self.occupied(changes):
+            raise PlaybackWait()
 
     def scan(self, progress=None, full=False):
         with self.operation:
             prior = {r["path"]: r for r in self.store.all("track")}
             seen, errors = set(), []
-            for folder, dirs, files in os.walk(self.root, followlinks=False):
+            unreadable = []
+            for folder, dirs, files in os.walk(self.root, followlinks=False, onerror=unreadable.append):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink()]
                 for name in files:
                     if name.startswith(".") or Path(name).suffix.lower() not in EXTENSIONS | {".ape"}:
@@ -58,7 +92,7 @@ class LibraryManager:
                         path = safe_path(self.root, relative)
                         old = prior.get(relative, {})
                         signature = file_stamp(path)
-                        if not full and not old.get("missing") and old.get("stamp") == signature:
+                        if not full and not old.get("read_error") and not old.get("missing") and old.get("stamp") == signature:
                             seen.add(relative)
                             if progress and (len(seen) + len(errors)) % 10 == 0:
                                 progress(len(seen), len(errors))
@@ -71,16 +105,23 @@ class LibraryManager:
                         row = {**old, "stamp": signature, "inspection": inspection, "id": old.get("id", uid()), "path": relative, "metadata": metadata,
                                "duration": duration, "hash": file_hash, "size": path.stat().st_size,
                                "scan_verified": old.get("scan_verified", False) and old.get("hash") == file_hash,
-                               "missing": False, "scanned_at": stamp(), "locks": old.get("locks", [])}
+                               "missing": False, "read_error": "", "scanned_at": stamp(), "locks": old.get("locks", [])}
                         self.store.put("track", row["id"], row)
                         seen.add(relative)
                     except (ValueError, OSError, UnicodeError, MutagenError, EOFError) as exc:
                         errors.append({"path": relative, "error": type(exc).__name__})
                     if progress and (len(seen) + len(errors)) % 10 == 0:
                         progress(len(seen), len(errors))
+            failed = {e["path"]: e["error"] for e in errors}
+            uncertain = bool(unreadable or (prior and not seen))
+            if uncertain:
+                errors.append({"path": "", "error": "目录不可达或空挂载，保留原曲库"})
             for relative, row in prior.items():
                 if relative not in seen:
-                    row["missing"] = True
+                    if relative in failed or uncertain:
+                        row["read_error"] = failed.get(relative, "目录暂时不可读")
+                    else:
+                        row["missing"] = True
                     self.store.put("track", row["id"], row)
             self.store.put("scan", "latest", {"at": stamp(), "count": len(seen), "errors": errors})
             return {"count": len(seen), "errors": errors}
@@ -104,6 +145,9 @@ class LibraryManager:
     def _inspect_findings(self):
         findings, albums = [], defaultdict(list)
         for row in self.store.all("track"):
+            if row.get("read_error"):
+                findings.append({"file_id": row["id"], "kind": "unreadable", "detail": "暂时无法读取，恢复后请重新体检"})
+                continue
             if row.get("missing"):
                 findings.append({"file_id": row["id"], "kind": "missing_file", "detail": "原文件不存在，等待核对身份"})
                 continue
@@ -172,7 +216,7 @@ class LibraryManager:
             change = {"id": uid(), "file_id": file_id, "kind": "tags", "path": row["path"],
                       "before_hash": row["hash"], "before": {k: row["metadata"][k] for k in diff},
                       "values": diff, "lock": lock, "source": source, "evidence": evidence or [],
-                      "status": "draft", "at": stamp()}
+                      "origin_version": 20, "status": "draft", "at": stamp()}
             self.store.put("change", change["id"], change)
             changes.append(change)
         return changes
@@ -194,7 +238,7 @@ class LibraryManager:
             destinations.add(destination.casefold())
             change = {"id": uid(), "file_id": file_id, "kind": "move", "path": row["path"], "destination": destination,
                       "before_hash": row["hash"], "before": {"path": row["path"]}, "values": {"path": destination},
-                      "lock": False, "source": "directory", "evidence": [], "status": "draft", "at": stamp()}
+                      "lock": False, "source": "directory", "evidence": [], "origin_version": 20, "status": "draft", "at": stamp()}
             self.store.put("change", change["id"], change)
             changes.append(change)
         return changes
@@ -205,7 +249,7 @@ class LibraryManager:
             raise ValueError("APE 当前仅供查看")
         change = {"id": uid(), "file_id": file_id, "kind": "artwork", "path": row["path"],
                   "before_hash": row["hash"], "before": {"cover": "当前内嵌封面"}, "values": {},
-                  "artwork": asset, "lock": False, "source": "manual", "evidence": [], "status": "draft", "at": stamp()}
+                  "artwork": asset, "lock": False, "source": "manual", "evidence": [], "origin_version": 20, "status": "draft", "at": stamp()}
         self.store.put("change", change["id"], change)
         return change
 
@@ -218,20 +262,27 @@ class LibraryManager:
         audio = safe_path(self.root, row["path"])
         path = audio.with_suffix(".zh.lrc" if translation else ".lrc")
         safe_path(self.root, path.relative_to(self.root).as_posix(), False)
+        check_lyric_owner(audio, path)
         if path.exists() and path.stat().st_size > 1024 * 1024:
             raise ValueError("原歌词文件过大，请单独检查")
         change = {"id": uid(), "file_id": file_id, "kind": "lyrics", "path": path.relative_to(self.root).as_posix(),
                   "before_hash": sha(path) if path.exists() else None, "audio_hash": row["hash"],
                   "before": {"lyrics": path.read_bytes().decode("utf-8", "replace") if path.exists() else ""},
-                  "values": {"lyrics": text}, "translation": translation, "lock": False, "source": origin, "evidence": [], "status": "draft", "at": stamp()}
+                  "values": {"lyrics": text}, "translation": translation, "lock": False, "source": origin, "evidence": [], "origin_version": 20, "status": "draft", "at": stamp()}
         self.store.put("change", change["id"], change)
         return change
 
-    def job(self, ids, undo=False):
-        with self.operation:
+    def job(self, ids, undo=False, correction_id=None):
+        with self.operation, self.store.transaction():
             changes = [self.store.get("change", i) for i in dict.fromkeys(ids)]
             if not changes or any(c is None for c in changes):
                 raise ValueError("修改草稿不存在")
+            if not undo and any(c.get("correction_id") != correction_id for c in changes):
+                raise ValueError("资料纠正只能由已批准的申请执行")
+            if correction_id:
+                parent = self.store.get("correction", correction_id, {})
+                if parent.get("status") != "executing" or list(ids) != parent.get("accepted_ids", parent.get("ids")):
+                    raise ValueError("申请与执行选择不一致")
             if len({c["kind"] == "move" for c in changes}) > 1:
                 raise ValueError("标签与目录迁移必须分批执行")
             if len({(c["file_id"], c["kind"], c.get("translation", False)) for c in changes}) != len(changes):
@@ -240,9 +291,18 @@ class LibraryManager:
                 raise ValueError("草稿已执行或正在其他任务中")
             selected = {c["id"] for c in changes}
             files = {c["file_id"] for c in changes}
-            if any(c["id"] not in selected and c["file_id"] in files and c["status"] in {"queued", "undo_queued"} for c in self.store.all("change")):
+            queued = self.store.documents("change", "json_extract(body,'$.status') IN ('queued','undo_queued')")
+            if any(c["id"] not in selected and c["file_id"] in files for c in queued):
                 raise ValueError("同一文件已有未完成任务，请先继续或回退原任务")
             job = {"id": uid(), "ids": [c["id"] for c in changes], "undo": undo, "status": "paused", "results": {}, "at": stamp()}
+            if not undo:
+                for c in changes:
+                    current = self.track(c["file_id"])
+                    if "bound_id" in c and current.get("server_id") != c["bound_id"]:
+                        raise ValueError("歌曲绑定已变化，请重新预览")
+                    c["bound_id"] = current.get("server_id")
+            if correction_id:
+                job["correction_id"] = correction_id
             for c in changes:
                 c["status"] = "undo_queued" if undo else "queued"
                 self.store.put("change", c["id"], c)
@@ -250,12 +310,25 @@ class LibraryManager:
 
     def run(self, job_id):
         if not self.worker.acquire(blocking=False):
-            return  # A second simultaneous resume remains paused; no second writer is started.
+            with self.store.transaction():
+                job = self.store.get("job", job_id)
+                if job and job["status"] in {"paused", "failed", "waiting_playback"}:
+                    self.store.put("job", job_id, {**job, "status": "queued", "stage": "等待前一个文件任务完成"})
+            return
         try:
             job = self.store.get("job", job_id)
-            if not job or job["status"] not in {"paused", "failed"}:
+            if not job or job["status"] not in {"paused", "failed", "waiting_playback", "queued"}:
                 raise ValueError("任务不可继续")
-            job["status"] = "running"
+            remaining = [self.store.get("change", cid) for cid in job["ids"]
+                         if not job["results"].get(cid, {}).get("ok")]
+            if job["status"] == "waiting_playback":
+                try:
+                    if self.occupied(remaining):
+                        return
+                except ValueError:
+                    pass  # Resolve unreadable tracks to per-entry errors in the write loop.
+            job.update(status="running", updated=stamp(), stage="核对文件与播放状态")
+            job.setdefault("started", stamp())
             self.store.put("job", job_id, job)
             for change_id in job["ids"]:
                 if self.store.get("job", job_id)["status"] == "paused":
@@ -265,6 +338,11 @@ class LibraryManager:
                 try:
                     with self.operation:
                         change = self.store.get("change", change_id)
+                        self.check_idle(remaining if change["kind"] == "move" else [change])
+                        if "bound_id" in change and change["bound_id"] != self.track(change["file_id"]).get("server_id"):
+                            raise ValueError("歌曲绑定已变化，请人工核对")
+                        if change["status"] not in ({"undo_queued","undone"} if job["undo"] else {"queued","rejected","applied"}):
+                            raise ValueError("修改已被其他任务接管，停止重复执行")
                         if change.get("correction_id") and not job["undo"]:
                             self.correction_guard(change)
                         if change["kind"] == "lyrics":
@@ -278,26 +356,43 @@ class LibraryManager:
                             job["results"][change_id] = {"ok": True, "skipped": True}
                             self.store.put("job", job_id, job)
                             continue
+                        with self.store.transaction():
+                            if self.store.get("job",job_id)["status"] == "paused":
+                                return
+                            job.update(stage="备份、回退与校验" if job["undo"] else "备份与校验音频", updated=stamp())
+                            self.store.put("job", job_id, job)
                         self._undo(change) if job["undo"] else self._apply(change)
+                        job.setdefault("versions", {})[change["file_id"]] = change["file_version"]
                     job["results"][change_id] = {"ok": True}
+                except PlaybackWait:
+                    job["results"].pop(change_id, None)
+                    job.update(status="waiting_playback", stage="等待播放结束，设备释放后继续", updated=stamp())
+                    self.store.put("job", job_id, job)
+                    return
                 except Exception as exc:
                     # Never include network URLs, credentials, absolute paths or arbitrary provider bodies.
                     job["results"][change_id] = {"ok": False, "error": str(exc) if isinstance(exc, ValueError) else type(exc).__name__}
-                live = self.store.get("job", job_id)
-                job["status"] = live["status"]
-                self.store.put("job", job_id, job)
+                with self.store.transaction():
+                    job.update(status=self.store.get("job", job_id)["status"], updated=stamp())
+                    self.store.put("job", job_id, job)
             job["status"] = "awaiting_scan" if all(r["ok"] for r in job["results"].values()) else "failed"
+            job["stage"] = "等待服务器扫描与核对" if job["status"] == "awaiting_scan" else "执行失败，请检查失败项"
             self.store.put("job", job_id, job)
         finally:
             self.worker.release()
 
     def pause(self, job_id):
-        job = self.store.get("job", job_id)
-        if not job or job["status"] != "running":
-            raise ValueError("任务当前未运行")
-        job["status"] = "paused"
-        self.store.put("job", job_id, job)
-        return job
+        with self.store.transaction():
+            job = self.store.get("job", job_id)
+            if not job or job["status"] not in {"running","waiting_playback","queued"}:
+                raise ValueError("任务当前未运行")
+            job.update(status="paused", stage="管理员已暂停")
+            self.store.put("job", job_id, job)
+            if job.get("correction_id"):
+                parent = self.store.get("correction", job["correction_id"])
+                parent.update(status="paused", stage=job["stage"])
+                self.store.put("correction", parent["id"], parent)
+            return job
 
     def _stage_effect(self, change, path, content=None, move_to=None):
         relative = path.relative_to(self.root).as_posix()
@@ -325,6 +420,8 @@ class LibraryManager:
 
     def _apply(self, change):
         row = self.track(change["file_id"])
+        if change["kind"] == "lyrics":
+            self._check_lyric_target(change, row)
         if row["path"].lower().endswith(".ape"):
             raise ValueError("APE 当前仅供查看")
         if change.get("effects"):
@@ -343,12 +440,13 @@ class LibraryManager:
             target = safe_path(self.root, change["destination"], False)
             if target.exists():
                 raise ValueError("目标已存在，不会覆盖")
+            self._move_owners(change)
             effects.append(self._stage_effect(change, path, move_to=change["destination"]))
             # Lyrics move with their track; shared artwork is copied and retained at source.
-            for sidecar in sorted(path.parent.glob(path.stem + "*.lrc")):
-                if sidecar.stem != path.stem and not sidecar.name.startswith(path.stem + "."):
-                    continue
+            for sidecar in sidecars(path):
+                check_lyric_owner(path, sidecar)
                 destination = target.with_name(target.stem + sidecar.name[len(path.stem):])
+                check_lyric_owner(target, destination)
                 if destination.exists():
                     raise ValueError("歌词目标重名")
                 change["effects"] = effects
@@ -440,7 +538,45 @@ class LibraryManager:
         self.store.put("change", change["id"], change)
         self._recover(change)
 
+    def _move_owners(self, change):
+        source, target = [safe_path(self.root, change[key], False) for key in ("path", "destination")]
+        paths = {p.name[len(source.stem):] for p in sidecars(source)} if source.parent.is_dir() else set()
+        recorded = {Path(e["path"]).name[len(source.stem):] for e in change.get("effects", [])
+                    if e.get("destination") and e["path"].lower().endswith(".lrc")}
+        dest_paths = {p.name[len(target.stem):] for p in sidecars(target)} if target.parent.is_dir() else set()
+        if change.get("effects"):
+            if (paths | dest_paths) != recorded:
+                raise ValueError("关联歌词已变化，请人工核对")
+        elif dest_paths:
+            raise ValueError("歌词目标重名或已有其他版本")
+        for suffix in paths | recorded:
+            for audio in (source, target):
+                check_lyric_owner(audio, audio.with_name(audio.stem + suffix))
+
+    def _finish(self, change, row, undo):
+        token = ("undo:" if undo else "apply:") + change["id"]
+        row.update(file_version=token, scan_verified=False, pending_verification=True)
+        change.update(status="undone" if undo else "applied",
+                      file_version={k: row.get(k) for k in ("file_version", "hash", "server_id", "path")})
+        with self.store.transaction():
+            self.store.put("track", row["id"], row)
+            self.store.put("change", change["id"], change)
+
+    def _preflight(self, change, undo):
+        self.check_idle([change])
+        if change.get("correction_id") and not undo:
+            self.correction_guard(change)
+        if change["kind"] == "move":
+            self._move_owners(change)
+        elif change["kind"] == "lyrics":
+            self._check_lyric_target(change, self.track(change["file_id"]))
+
     def _recover(self, change):
+        self._preflight(change, False)
+        if change["kind"] == "lyrics":
+            audio = safe_path(self.root, self.track(change["file_id"])["path"])
+            if sha(audio) != change["audio_hash"]:
+                raise ValueError("歌曲在歌词暂存后已变化，请重新预览")
         for effect in change["effects"]:
             source = safe_path(self.root, effect["path"], False)
             target = safe_path(self.root, effect["destination"], False) if effect["destination"] else source
@@ -449,7 +585,9 @@ class LibraryManager:
                 effect["done"] = True
             elif source != target and current == effect["after"] and source.exists() and sha(source) == effect["before"]:
                 # Recover a crash after the no-overwrite hardlink but before unlink/journal.
-                source.unlink()
+                with self.playback_gate:
+                    self._preflight(change, False)
+                    source.unlink()
                 effect["done"] = True
             elif effect["done"]:
                 raise ValueError("任务中断后文件又被修改，请人工核对")
@@ -462,15 +600,19 @@ class LibraryManager:
                     if target.exists():
                         raise ValueError("迁移目标已存在")
                     # link+unlink refuses overwrite; mounted library must support hardlinks.
-                    os.link(source, target)
-                    source.unlink()
+                    with self.playback_gate:
+                        self._preflight(change, False)
+                        os.link(source, target)
+                        source.unlink()
                 else:
                     stage = safe_path(self.root, effect["stage"], False) if effect.get("stage") else source.parent / (".jiayin-" + uid() + source.suffix)
                     if not effect.get("stage"):
                         stage.write_bytes(bytes.fromhex(effect["new_content"]))
                     if sha(stage) != effect["after"]:
                         raise ValueError("暂存文件验证失败")
-                    os.replace(stage, target)
+                    with self.playback_gate:
+                        self._preflight(change, False)
+                        os.replace(stage, target)
                 effect["done"] = True
             self.store.put("change", change["id"], change)
         row = self.track(change["file_id"])
@@ -485,12 +627,20 @@ class LibraryManager:
         if change.get("lock"):
             row["locks"] = sorted(set(row["locks"]) | set(change["values"]))
         self.refresh_inspection(row)
-        self.store.put("track", row["id"], row)
-        change["status"] = "applied"
         change["applied_at"] = stamp()
-        self.store.put("change", change["id"], change)
+        self._finish(change, row, False)
+
+    def _check_lyric_target(self, change, row):
+        audio = safe_path(self.root, row["path"])
+        lyric = safe_path(self.root, change["path"], False)
+        if audio.with_suffix(".zh.lrc" if change.get("translation") else ".lrc") != lyric:
+            raise ValueError("歌词对应的歌曲路径已变化，请重新核对")
+        check_lyric_owner(audio, lyric)
 
     def _undo(self, change):
+        self._preflight(change, True)
+        if change["kind"] == "lyrics":
+            self._check_lyric_target(change, self.track(change["file_id"]))
         # Preflight all effects before restoring any; interrupted undo is journalled per effect.
         for effect in change["effects"]:
             original = safe_path(self.root, effect["path"], False)
@@ -525,15 +675,21 @@ class LibraryManager:
             target = safe_path(self.root, effect["destination"] or effect["path"], False)
             if effect["destination"]:
                 original.parent.mkdir(parents=True, exist_ok=True)
-                if not original.exists():
-                    os.link(target, original)
-                target.unlink()
+                with self.playback_gate:
+                    self._preflight(change, True)
+                    if not original.exists():
+                        os.link(target, original)
+                    target.unlink()
             elif effect["before"] is None:
-                target.unlink()
+                with self.playback_gate:
+                    self._preflight(change, True)
+                    target.unlink()
             else:
                 temporary = original.parent / (".jiayin-undo-" + change["id"] + original.suffix)
                 shutil.copy2(self.store.path / effect["backup"], temporary)
-                os.replace(temporary, original)
+                with self.playback_gate:
+                    self._preflight(change, True)
+                    os.replace(temporary, original)
             effect["undone"] = True
             self.store.put("change", change["id"], change)
         row = self.track(change["file_id"])
@@ -546,9 +702,8 @@ class LibraryManager:
         row["locks"] = change.get("old_locks", row["locks"])
         row["scan_verified"] = False
         self.refresh_inspection(row)
-        self.store.put("track", row["id"], row)
-        change["status"] = "undone"
-        self.store.put("change", change["id"], change)
+        row["size"] = safe_path(self.root, row["path"]).stat().st_size
+        self._finish(change, row, True)
 
     def summary(self, refresh=False):
         rows = [r for r in self.store.all("track") if not r.get("missing")]

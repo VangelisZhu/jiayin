@@ -1,5 +1,6 @@
 """Admin-only workbench. Candidate IDs and file state are resolved on the server."""
 import os
+from functools import lru_cache
 import subprocess
 import threading
 import time
@@ -92,6 +93,18 @@ def compare_album(rows, candidate):
             [(r["id"], r["hash"], r["locks"]) for r in rows])}
 
 
+VERSION = "preview.20"
+
+
+@lru_cache(maxsize=1)
+def has_fingerprint():
+    try:
+        result = subprocess.run([os.getenv("JIAYIN_FFMPEG", "ffmpeg"), "-hide_banner", "-muxers"], timeout=8, capture_output=True)
+        return result.returncode == 0 and b"chromaprint" in result.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def fingerprint(path):
     result = subprocess.run([os.getenv("JIAYIN_FFMPEG", "ffmpeg"), "-nostdin", "-v", "error",
                              "-threads", "1", "-i", str(path), "-map", "0:a:0", "-t", "120",
@@ -117,7 +130,7 @@ def install_studio(app, store, library, apply):
         groups = [g for g in report.get(kind, []) if (g["id"] in hidden) == ignored and
                   norm(q) in norm(g["name"] + " " + g["credit"])]
         page = sorted(groups, key=lambda g: (-len(g["ids"]), g["name"]))[max(offset,0):max(offset,0)+40]
-        return {"version": "preview.18", "tracks": len(rows), "total": len(groups),
+        return {"version": VERSION, "fingerprint_available": has_fingerprint(), "tracks": len(rows), "total": len(groups),
                 "counts": {k: sum(g["id"] not in hidden for g in items) for k, items in report.items()},
                 "items": [{**{k:v for k,v in g.items() if k != "ids"}, "count": len(g["ids"])} for g in page]}
 
@@ -131,6 +144,8 @@ def install_studio(app, store, library, apply):
         revision = store.get("revision", "counter", 0)
         updates = []
         for row in rows:
+            if row.get("pending_verification") or row.get("read_error"):
+                raise ValueError("请先完成该曲目文件核对再发布整理关系")
             revision += 1
             row.update(published_revision=revision, published_server_id=row["server_id"],
                        published_hash=row["hash"], relation_event=event["id"])
@@ -309,6 +324,8 @@ def install_studio(app, store, library, apply):
 
     @app.post("/api/studio/tasks/{kind}")
     def start(kind: Literal["prepare","fingerprint"], body: ApplyRequest, background: BackgroundTasks):
+        if kind == "fingerprint" and not has_fingerprint():
+            raise ValueError("当前 FFmpeg 不支持 Chromaprint，无法计算指纹")
         if library.worker.locked() or not lock.acquire(False):
             raise ValueError("已有任务正在执行")
         try:
@@ -324,6 +341,8 @@ def install_studio(app, store, library, apply):
     @app.post("/api/studio/resume/{tid}")
     def resume(tid: str, background: BackgroundTasks):
         task = store.get("task", tid)
+        if not has_fingerprint():
+            raise ValueError("当前 FFmpeg 不支持 Chromaprint")
         if not task or task["kind"] != "fingerprint" or task["status"] not in {"paused","failed"}:
             raise ValueError("任务不可继续")
         body = ApplyRequest(ids=task["files"])

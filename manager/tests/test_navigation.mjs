@@ -156,3 +156,24 @@ test('ownership review loads full detail and only publishes checked song IDs',as
  assert.deepEqual(JSON.parse(JSON.stringify(call.body.track_ids)),['one']);
  assert.equal(call.body.accept,true);
 });
+
+test('review details are lazy and an empty field selection cannot submit',async()=>{
+ const b=await browser();
+ const item={id:'sample',username:'Demo',status:'pending',preview:[{id:'one',title:'Generated',kind:'tags',before:{title:'A'},values:{title:'B'}}]};
+ b.routes.set('corrections',{value:{items:[item],revision:'v1'}});
+ b.routes.set('corrections/sample',{value:{...item,decisions:[{id:'one',selected:true}]}});
+ b.h.state.page='corrections';await b.h.render();
+ const all=n=>[n,...n.children.flatMap(x=>x instanceof Element?all(x):[])];
+ const action=(root,label)=>all(root).find(n=>n.tag==='button'&&n.textContent===label);
+ assert.ok(!b.calls.some(x=>x.path==='corrections/sample'));
+ await action(b.app,'审核').click();
+ const box=all(b.drawer).find(n=>n.tag==='input'&&n.attrs['aria-label']==='歌名');
+ box.checked=false;
+ await action(b.drawer,'批准选中修改').click();
+ assert.match(b.drawer.textContent,/至少选择一个字段/);
+ assert.ok(!b.calls.some(x=>x.path==='corrections/sample/review'));
+ box.checked=true;
+ await action(b.drawer,'批准选中修改').click();
+ const submitted=b.calls.find(x=>x.path==='corrections/sample/review');
+ assert.equal(submitted.body.fields.one[0],'title');
+});

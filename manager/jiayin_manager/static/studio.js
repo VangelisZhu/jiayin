@@ -79,7 +79,7 @@ export async function studio({api,el,text,button,actions,dialog,shell,go,names,t
           if(!chosen.length)throw Error('请先勾选歌曲');
           return edit(chosen);
         }),button('AI 分析',()=>{state.selected=new Set(ids);close();return analyzeSelected();}),
-        button('计算本地指纹',async()=>{
+        data.fingerprint_available===false ? text('当前 FFmpeg 不支持 Chromaprint，已停用指纹计算。') : button('计算本地指纹',async()=>{
           await api('studio/tasks/fingerprint','POST',{ids});close();await go('jobs');
         }));
     }

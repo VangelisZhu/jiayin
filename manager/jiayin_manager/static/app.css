@@ -11,3 +11,10 @@
 .studio-supported{border-inline-start:4px solid #5d9272}
 .studio-review{border-inline-start:4px solid #c59035}
 .studio-conflict{border-inline-start:4px solid #b96554}
+
+.review-card {overflow-wrap:anywhere}
+.review-card h3 {margin-block: .7rem .35rem}
+.review-card [role=alert]:empty {display:none}
+.review-card .warn, #drawer [role=alert] {color:#a73922}
+@media(prefers-color-scheme:dark){.review-card .warn,#drawer [role=alert]{color:#ffae94}}
+@media(max-width:540px){.review-card button,.actions input[type=search]{min-height:44px;max-width:100%}}

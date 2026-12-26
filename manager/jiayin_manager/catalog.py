@@ -148,8 +148,11 @@ def inspect_file(path):
         try:
             text = lrc.read_text("utf-8-sig")
             details["lyrics_broken"] = broken(text)
-            stamps = [int(a)*60 + float(b) for a,b in re.findall(r"(?m)^\[(\d{1,3}):(\d{2}(?:\.\d+)?)\]", text)]
-            details["lyrics_timeline"] = any(b < a for a,b in zip(stamps, stamps[1:])) or bool(stamps and max(stamps) > audio.info.length + 5)
+            from .lyrics import parse
+            report = parse(text)
+            details["lyrics_lines"] = report["errors"][:50]
+            details["lyrics_timeline"] = bool(report["errors"] or
+                any(t > (audio.info.length + 5) * 1000 for t, _, _ in report["cues"]))
         except UnicodeError:
             details["lyrics_broken"] = True
     return details

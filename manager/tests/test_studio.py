@@ -111,7 +111,13 @@ def test_scan_incremental_and_group_identity(setup,monkeypatch):
 @pytest.mark.skipif(not shutil.which("ffmpeg"),reason="Linux container test")
 def test_local_fingerprint_cache(setup):
     api,app,rows,_=setup
-    task=api.post("/api/studio/tasks/fingerprint",json={"ids":[rows[0]["id"]]}).json()
+    from jiayin_manager.studio import has_fingerprint
+    result=api.post("/api/studio/tasks/fingerprint",json={"ids":[rows[0]["id"]]})
+    if not has_fingerprint():
+        assert result.status_code == 409 and "Chromaprint" in result.text
+        assert not app.state.store.all("task")
+        return
+    task=result.json()
     assert app.state.store.get("task",task["id"])["status"]=="completed"
     assert app.state.store.get("fingerprint",rows[0]["id"])["pcm"]
 

@@ -47,6 +47,7 @@ class Store:
             END;
         """)
         self.db.commit()
+        self.epoch = secrets.token_hex(8)
         key_path = self.path / "vault.key"
         if not key_path.exists():
             fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -57,12 +58,27 @@ class Store:
     @contextmanager
     def transaction(self):
         with self.lock:
+            # Each helper can join a caller's transaction without committing its siblings.
+            self.db.execute("SAVEPOINT unit")
             try:
                 yield self.db
-                self.db.commit()
+                self.db.execute("RELEASE unit")
             except BaseException:
-                self.db.rollback()
+                self.db.execute("ROLLBACK TO unit")
+                self.db.execute("RELEASE unit")
                 raise
+
+    def documents(self, kind, where="1", params=()):
+        # SQL fragments are internal constants, input is always bound separately.
+        with self.lock:
+            rows = self.db.execute("SELECT body FROM documents WHERE kind=? AND " + where,
+                                   (kind, *params)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def keyed(self, kind):
+        with self.lock:
+            return {r[0]: json.loads(r[1]) for r in self.db.execute(
+                "SELECT id,body FROM documents WHERE kind=?", (kind,))}
 
     def put_many(self, entries):
         with self.transaction() as db:
@@ -71,7 +87,7 @@ class Store:
 
     def put(self, kind, key, value):
         with self.transaction() as db:
-            db.execute("INSERT OR REPLACE INTO documents VALUES(?,?,?)", (kind, key, json.dumps(value, ensure_ascii=False)))
+            db.execute("INSERT INTO documents VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body", (kind, key, json.dumps(value, ensure_ascii=False)))
         return value
 
     def get(self, kind, key, default=None):

@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from pydantic import Field
 
-from .files import decode_candidates, embedded_lyrics, safe_path, sha
+from .files import decode_candidates, embedded_lyrics, safe_path, sha, sidecars
 from .library import LibraryManager, uid
 from .models import AnalysisRequest, ApplyRequest, EditRequest, StrictModel
 from .navidrome import Navidrome
@@ -91,6 +91,8 @@ def create_app(root=None, data=None, password=None, transport=None):
     ai_task_lock = threading.Lock()
     @asynccontextmanager
     async def lifespan(instance):
+        from .studio import has_fingerprint
+        has_fingerprint()
         service = instance.state.corrections
         worker = threading.Thread(target=service.scheduler, daemon=True, name="jiayin-corrections")
         worker.start()
@@ -237,20 +239,33 @@ def create_app(root=None, data=None, password=None, transport=None):
     @app.post("/api/changes/tags")
     def edit(body: EditRequest):
         with library.operation:
-            return library.draft(body.ids, body.values, body.lock)
+            with store.transaction():
+                return library.draft(body.ids, body.values, body.lock)
 
     @app.post("/api/changes/move")
     def move(body: ApplyRequest):
         with library.operation:
-            return library.move_draft(body.ids)
+            with store.transaction():
+                return library.move_draft(body.ids)
 
     @app.get("/api/changes")
-    def changes():
+    def changes(summary: bool = False, drafts: bool = False):
+        if summary:
+            with store.lock:
+                data = store.db.execute("""SELECT id, json_extract(body,'$.status'), json_extract(body,'$.path'),
+                    json_array_length(body,'$.effects'),json_extract(body,'$.correction_id')
+                    FROM documents WHERE kind='change' AND json_extract(body,'$.status')
+                    IN ('legacy_review','applied','queued')""").fetchall()
+            return [{"id": r[0], "status": r[1], "path": r[2], "can_undo": bool(r[3]), "correction_id": r[4]} for r in data]
+        if drafts:
+            return store.documents("change", "json_extract(body,'$.status')='draft' AND json_extract(body,'$.correction_id') IS NULL")
         # Journal backup paths/content are internal implementation details.
         return [{**{k: v for k, v in c.items() if k != "effects"}, "can_undo": bool(c.get("effects")) and c["status"] in {"applied", "queued"}} for c in store.all("change")]
 
     @app.post("/api/changes/{change_id}/reject")
     def reject(change_id: str):
+        if store.get("change", change_id, {}).get("correction_id"):
+            raise ValueError("请在资料纠正页面处理此申请")
         with library.operation:
             c = store.get("change", change_id)
             if not c or c["status"] not in {"draft", "queued"} or c.get("effects") or library.worker.locked():
@@ -271,16 +286,27 @@ def create_app(root=None, data=None, password=None, transport=None):
                 for task in store.all("task")]
 
     @app.get("/api/jobs")
-    def jobs():
-        return store.all("job")
+    def jobs(summary: bool = False):
+        rows = store.all("job")
+        if summary:
+            for row in rows:
+                row.pop("versions", None)
+                row["verification"] = row.get("verification", [])[:3]
+        return rows
 
     @app.post("/api/jobs")
     def apply(body: ApplyRequest):
-        with library.operation:
-            if store.get("config", "navidrome"):
-                navidrome.capture()
-                snapshot_id = uid()
-                navidrome.backup_database(snapshot_id)
+        configured = store.get("config", "navidrome")
+        drafts = [store.get("change", cid, {}) for cid in body.ids]
+        if any(c.get("correction_id") or c.get("status") != "draft" for c in drafts):
+            raise ValueError("请选择独立的有效草稿，资料纠正请从申请审核")
+        if configured:
+            navidrome.capture()
+            snapshot_id = uid()
+            navidrome.backup_database(snapshot_id)
+        with library.operation, store.transaction():
+            if store.get("config", "navidrome") != configured:
+                raise ValueError("服务器连接已变化，请重新确认")
             job = library.job(body.ids)
             if store.get("config", "navidrome"):
                 store.put("server-state-job", job["id"], store.get("server-state", "latest"))
@@ -296,8 +322,13 @@ def create_app(root=None, data=None, password=None, transport=None):
 
     @app.post("/api/jobs/{job_id}/resume")
     def resume(job_id: str, background: BackgroundTasks):
-        if library.worker.locked():
-            raise ValueError("其他任务运行中，请稍后继续")
+        with store.transaction():
+            job = store.get("job", job_id, {})
+            if job.get("correction_id"):
+                raise ValueError("请从资料纠正申请继续，避免绕过审核")
+            if job.get("status") not in {"paused", "failed"}:
+                raise ValueError("任务不可继续")
+            store.put("job", job_id, {**job, "status": "queued", "stage": "排队中"})
         background.add_task(library.run, job_id)
         return {"ok": True}
 
@@ -314,9 +345,23 @@ def create_app(root=None, data=None, password=None, transport=None):
         raw = path.read_bytes() if path.exists() else b""
         if len(raw) > 1024 * 1024:
             raise ValueError("歌词文件过大，请手动检查")
+        from .files import check_lyric_owner
+        variants = []
+        for side in sidecars(audio):
+            role = "原词" if side == path else "译词" if side == audio.with_suffix(".zh.lrc") else "其他版本"
+            try:
+                check_lyric_owner(audio, side)
+            except ValueError:
+                role = "归属待核对"
+            variants.append({"name": side.name, "role": role})
         embedded = embedded_lyrics(audio)
         return {"text": raw.decode("utf-8-sig", "replace") if raw else (embedded[0]["text"] if embedded else ""), "candidates": decode_candidates(raw), "embedded": embedded,
-                "translations": [p.name for p in audio.parent.glob(audio.stem + ".*.lrc")], "hash": sha(path) if path.exists() else None}
+                "variants": variants, "translations": [p.name for p in sidecars(audio) if p != path], "hash": sha(path) if path.exists() else None}
+
+    @app.post("/api/lyrics/inspect/content")
+    def inspect_lyrics(body: LyricEdit):
+        from .lyrics import parse
+        return parse(body.text)
 
     @app.post("/api/lyrics/{file_id}")
     def lyric_edit(file_id: str, body: LyricEdit):
@@ -496,7 +541,13 @@ def create_app(root=None, data=None, password=None, transport=None):
 
     @app.get("/api/navidrome")
     def server_config():
-        return {"config": store.get("config", "navidrome", {}), "verification": store.get("verification", "latest")}
+        from .studio import VERSION, has_fingerprint
+        import platform
+        return {"config": store.get("config", "navidrome", {}), "version": VERSION,
+                "architecture": platform.machine(), "fingerprint": has_fingerprint(),
+                "db_ready": Path(os.getenv("JIAYIN_NAVIDROME_DB", "")).is_file(),
+                "free_gib": round(shutil.disk_usage(store.path).free / (1024**3), 1),
+                "music_writable": os.access(root, os.W_OK)}
 
     @app.get("/api/navidrome/catalog")
     def server_catalog():
@@ -521,19 +572,7 @@ def create_app(root=None, data=None, password=None, transport=None):
 
     @app.post("/api/navidrome/verify")
     def verify(job_id: str | None = None):
-        results = navidrome.verify(job_id)
-        for item in store.all("correction"):
-            if item.get("job_id") and (not job_id or item["job_id"] == job_id):
-                job = store.get("job", item["job_id"], {})
-                if job.get("status") == "verified":
-                    item["status"] = "verified"
-                    store.put("correction", item["id"], item)
-            if job_id:
-                verified = store.get("job", job_id, {})
-                if verified.get("undo") and verified.get("status") == "verified" and set(item["ids"]) & set(verified["ids"]):
-                    item["status"] = "undone"
-                    store.put("correction", item["id"], item)
-        return results
+        return navidrome.verify(job_id)
 
     @app.post("/api/client/token")
     def client_token():
@@ -548,7 +587,7 @@ def create_app(root=None, data=None, password=None, transport=None):
     @app.get("/api/backup")
     def backup():
         with library.operation:
-            if library.worker.locked():
+            if library.worker.locked() or app.state.corrections.execution.locked():
                 raise ValueError("请先暂停文件任务再导出备份")
             exports = store.path / "exports"
             exports.mkdir(exist_ok=True)
@@ -559,9 +598,16 @@ def create_app(root=None, data=None, password=None, transport=None):
             export_path = exports / (uid() + ".zip")
             with zipfile.ZipFile(export_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
                 # Deliberate allowlist: never export vault, secrets, auth, session DB or raw config.
-                for kind in ("track", "change", "job", "identity", "server-before", "verification", "ignored", "relation-event"):
-                    archive.writestr(kind + ".json", json.dumps(store.all(kind), ensure_ascii=False))
-                archive.writestr("correction.json", json.dumps([{k: v for k, v in c.items() if k != "device_digest"} for c in store.all("correction")], ensure_ascii=False))
+                with store.lock:
+                    for kind in ("track", "change", "job", "identity", "server-before", "verification", "ignored", "relation-event"):
+                        archive.writestr(kind + ".json", json.dumps(store.all(kind), ensure_ascii=False))
+                    archive.writestr("correction.json", json.dumps([{k: v for k, v in c.items() if k != "device_digest"} for c in store.all("correction")], ensure_ascii=False))
+                    archive.writestr("server-before.map.json", json.dumps(store.keyed("server-before"), ensure_ascii=False))
+                    for kind in ("ownership", "ownership-meta", "revision", "server-before-job", "server-state-job"):
+                        archive.writestr(kind + ".map.json", json.dumps(store.keyed(kind), ensure_ascii=False))
+                    archive.writestr("ownership-request.json", json.dumps(
+                        [{k: v for k, v in c.items() if k != "device_digest"} for c in store.all("ownership-request")],
+                        ensure_ascii=False))
                 for cover in (store.path / "artwork").glob("*.jpg"):
                     if __import__("re").fullmatch(r"[0-9a-f]{64}\.jpg", cover.name) and cover.is_file() and not cover.is_symlink():
                         archive.write(cover, "artwork/" + cover.name)

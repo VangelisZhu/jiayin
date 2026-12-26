@@ -81,11 +81,26 @@ def main():
             raise ValueError("恢复目标必须为空目录；先停止服务并保留原数据目录")
         kinds = {"track", "change", "job", "identity", "server-before", "verification", "ignored", "relation-event"}
         with zipfile.ZipFile(args.backup) as archive:
+            maps = ("server-before", "ownership", "ownership-meta", "revision", "server-before-job", "server-state-job")
+            extra = {k + ".map.json" for k in maps} | {"ownership-request.json"}
             for info in archive.infolist():
-                if info.filename not in {k + ".json" for k in kinds} | {"correction.json"} and not re.fullmatch(r"backups/[0-9a-f]{32}/[0-9]+|artwork/[0-9a-f]{64}\.jpg", info.filename):
+                if info.filename not in extra and info.filename not in {k + ".json" for k in kinds} | {"correction.json"} and not re.fullmatch(r"backups/[0-9a-f]{32}/[0-9]+|artwork/[0-9a-f]{64}\.jpg", info.filename):
                     raise ValueError("备份中包含不允许的路径")
             store = Store(args.data)
+            for kind in maps:
+                if kind + ".map.json" in archive.namelist():
+                    store.put_many((kind, k, v) for k, v in json.loads(archive.read(kind + ".map.json")).items())
+            if "ownership-request.json" in archive.namelist():
+                for item in json.loads(archive.read("ownership-request.json")):
+                    store.put("ownership-request", item["id"], item)
             for kind in kinds:
+                if kind == "server-before":
+                    if "server-before.map.json" not in archive.namelist():
+                        # Legacy exports retained song IDs, not the file-ID map keys.
+                        lookup = {t.get("server_id"):t["id"] for t in json.loads(archive.read("track.json"))}
+                        store.put_many((kind,lookup[v["id"]],v) for v in json.loads(archive.read("server-before.json"))
+                                       if v.get("id") in lookup and v.get("id"))
+                    continue
                 if kind in {"ignored", "relation-event"} and kind + ".json" not in archive.namelist():
                     continue
                 values = json.loads(archive.read(kind + ".json"))
@@ -94,7 +109,7 @@ def main():
                     store.put(kind, key, value)
             if "correction.json" in archive.namelist():
                 for value in json.loads(archive.read("correction.json")):
-                    if value["status"] in {"approved", "executing", "waiting_playback"}:
+                    if value["status"] in {"approved", "executing", "waiting_playback", "queued"}:
                         value["status"] = "paused"
                     store.put("correction", value["id"], value)
             for info in archive.infolist():

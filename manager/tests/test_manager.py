@@ -627,6 +627,31 @@ def test_metadata_verification_keeps_concurrent_user_choices_without_relaxing_id
     assert set(calls) <= {"getScanStatus", "getPlaylist"}
 
 
+@pytest.mark.parametrize("album_names,expected", [(["甲", "乙"], True), (["乙", "甲"], False), (["某组合"], False)])
+def test_performer_only_verification_with_server_album_fallback(env, album_names, expected):
+    app, _, root = env
+    row = first(app)
+    row["server_id"] = row["baseline_server_id"] = "s1"
+    app.state.store.put("track", row["id"], row)
+    _, job = apply_one(app, {"artists": ["甲", "乙"], "artist_credit": "甲 / 乙"})
+    row = first(app)
+    m = row["metadata"]
+    m["album_artists"] = []
+    m["compilation"] = False
+    app.state.store.put("track", row["id"], row)
+    song = dict(id="s1", title=m["title"], album=m["album"], duration=row["duration"],
+                genres=[{"name": g} for g in m["genres"]],
+                artist=m["artist_credit"], artists=[{"name": a} for a in m["artists"]],
+                albumArtists=[{"name": a} for a in album_names])
+    nav = app.state.navidrome
+    nav.request = lambda method, params=None: {"scanStatus": {"scanning": False}}
+    nav.catalog = lambda: [song]
+    assert nav.verify(job["id"])[0]["ok"] is expected
+    assert not first(app)["scan_verified"]
+    if expected:
+        assert first(app)["published_metadata"]["album_artists"] == []
+
+
 def test_lyric_verification_preserves_server_baseline_without_approving_bad_tags(env):
     app, _, root = env
     row = first(app)
@@ -642,11 +667,62 @@ def test_lyric_verification_preserves_server_baseline_without_approving_bad_tags
     with pytest.raises(ValueError, match="完成文件任务"):
         nav.verify(job["id"])
     app.state.library.run(job["id"])
+    assert not nav.verify(job["id"])[0]["ok"]
+    assert app.state.store.get("job", job["id"])["status"] == "awaiting_scan"
+    nav.request = lambda method, params=None: (
+        {"lyricsList": {"structuredLyrics": [{"line": [{"start": 0, "value": "生成的测试歌词"}]}]}}
+        if method == "getLyricsBySongId" else {"scanStatus": {"scanning": False}})
     assert nav.verify(job["id"])[0]["ok"]
     assert not first(app)["scan_verified"]  # Does not open directory migration.
     assert app.state.store.get("job", job["id"])["status"] == "verified"
     song["title"] = "Unexpected server change"
     assert not nav.verify(job["id"])[0]["ok"]
+
+
+def test_simultaneous_lyrics_require_all_original_text_and_exact_times():
+    from jiayin_manager.navidrome import lyrics_match
+    source = "[ti:示例]\n[00:00.5]你好\n[00:00.5]안녕 Hello\n[00:02.11]夜の空"
+    cues = [{"start": 500, "value": "안녕 Hello\n你好"}, {"start": 2110, "value": "夜の空"}]
+    assert lyrics_match(source, [{"line": cues}])
+    assert not lyrics_match(source, [{"line": cues[:1]}])
+    assert not lyrics_match(source, [{"line": cues + [{"start": 2500, "value": "过期歌词"}]}])
+    cues[-1]["start"] = 2120
+    assert not lyrics_match(source, [{"line": cues}])
+
+
+def test_shared_lyrics_block_new_draft_and_existing_job_after_new_sibling(env):
+    app, _, root = env
+    lib, row = app.state.library, first(app)
+    audio = root / row["path"]
+    lyric = audio.with_suffix(".lrc")
+    lyric.write_bytes(b"before")
+    change = lib.lyric_draft(row["id"], "[00:00.00]示例", "generated")
+    audio.with_suffix(".mp3").write_bytes(b"other")
+    with pytest.raises(ValueError, match="共用"):
+        lib.lyric_draft(row["id"], "[00:00.00]示例", "generated")
+    job = lib.job([change["id"]])
+    lib.run(job["id"])
+    assert app.state.store.get("job", job["id"])["status"] == "failed"
+    assert lyric.read_bytes() == b"before"
+
+
+@pytest.mark.parametrize("tail,invalid", [("]orphan", True), ("[00:1.2]fragment", True),
+                                           ("[00:00.01]同一时间", False)])
+def test_lyric_inspection_flags_malformed_tails(env, tail, invalid):
+    from jiayin_manager.catalog import inspect_file
+    app, _, root = env
+    audio = root / first(app)["path"]
+    audio.with_suffix(".lrc").write_text("[00:00.01]같이 Together\n" + tail, encoding="utf8")
+    assert inspect_file(audio)["lyrics_timeline"] is invalid
+
+
+def test_brackets_are_literal_in_sidecar_names(tmp_path):
+    from jiayin_manager.files import sidecars
+    audio = tmp_path / "song[1].flac"
+    names = ["song[1].lrc", "song[1].zh.lrc", "song1.lrc", "song[1] live.lrc"]
+    for name in names:
+        (tmp_path / name).touch()
+    assert [p.name for p in sidecars(audio)] == names[:2]
 
 
 def test_shared_catalog_only_exports_verified_bound_ids(env):

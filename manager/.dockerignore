@@ -7,3 +7,6 @@ tests/
 *.pyc
 data/
 demo/
+
+**/__pycache__
+**/*.pyc

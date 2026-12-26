@@ -181,20 +181,27 @@ def install_ownership(app, store, library, service):
 
     @router.post("/api/ownership/{item_id}/review")
     def review(item_id: str, body: Review):
+        original = store.get("ownership-request", item_id)
+        if not original or original["status"] != "pending":
+            raise ValueError("申请已处理，请刷新")
+        selected = set(body.track_ids)
+        if body.accept and (not selected or len(selected) != len(body.track_ids)
+                            or not selected <= {e["track_id"] for e in original["entries"]}):
+            raise ValueError("请选择有效歌曲")
+        chosen = [e for e in original["entries"] if e["track_id"] in selected] if body.accept else []
+        targets = {e["target"]["id"]: e["target"]["name"] for e in chosen if e["target"]["id"]}
+        mismatch = False
+        for aid, name in targets.items():
+            artist = service.nd.request("getArtist", {"id": aid}).get("artist", {})
+            mismatch |= artist.get("id") != aid or artist.get("name") != name
         with library.operation, service.lock:
             item = store.get("ownership-request", item_id)
-            if not item or item["status"] != "pending":
+            if item != original:
                 raise ValueError("申请已处理，请刷新")
-            selected = set(body.track_ids)
-            if body.accept and (not selected or not selected <= {e["track_id"] for e in item["entries"]}):
-                raise ValueError("请选择有效歌曲")
-            chosen = [e for e in item["entries"] if e["track_id"] in selected] if body.accept else []
+            chosen = [e for e in item["entries"] if body.accept and e["track_id"] in selected]
             try:
-                targets = {e["target"]["id"]: e["target"]["name"] for e in chosen if e["target"]["id"]}
-                for aid, name in targets.items():
-                    artist = service.nd.request("getArtist", {"id": aid}).get("artist", {})
-                    if artist.get("id") != aid or artist.get("name") != name:
-                        raise ValueError("目标歌手身份已变化，请重新预览")
+                if mismatch:
+                    raise ValueError("目标歌手身份已变化，请重新预览")
                 for e in chosen:
                     assert_entry(e)
             except ValueError as exc:
@@ -233,30 +240,44 @@ def install_ownership(app, store, library, service):
     def catalog(request: Request, after: int = 0):
         actor = service.actor(request)
         with library.operation, service.lock:
-            bindings = {}
-            for row in store.all("track"):
-                if row.get("server_id") and not row.get("missing"):
-                    bindings.setdefault(row["server_id"], []).append(row["id"])
-            stale = [r for r in store.all("ownership") if r["target"] is not None and bindings.get(r["track_id"]) != [r["file_id"]]]
+            seen_revision = store.track_revision()
+            if (store.get("ownership-meta", "checked_revision") == seen_revision
+                    and store.get("ownership-meta", "counter", 0) <= max(0, after)):
+                return {"library_id": store.get("ownership-meta", "identity"), "tracks": [],
+                        "cursor": after, "has_more": False}
+            stale = []
+            if store.get("ownership-meta", "checked_revision") != seen_revision:
+                with store.lock:
+                    bindings = {}
+                    for row in store.db.execute("""SELECT json_extract(body,'$.server_id'),id FROM documents
+                            WHERE kind='track' AND NOT coalesce(json_extract(body,'$.missing'),0)"""):
+                        if row[0]:
+                            bindings.setdefault(row[0], []).append(row[1])
+                stale = [r for r in store.all("ownership") if r["target"] is not None
+                         and bindings.get(r["track_id"]) != [r["file_id"]]]
             if stale:
                 with store.transaction() as db:
                     for r in stale:
                         publish(db, r["track_id"], None, r["request_id"], r["file_id"])
-            candidates = sorted([r for r in store.all("ownership") if r["sequence"] > max(0, after)], key=lambda r: r["sequence"])[:50]
-            rows, cursor = [], after
-            for r in candidates:
-                cursor = r["sequence"]
-                try:
-                    row = service.row(r["track_id"], actor)
-                    if r["target"] is None or row["id"] == r["file_id"]:
-                        rows.append({k: v for k, v in r.items() if k != "file_id"})
-                except HTTPException as exc:
-                    if exc.status_code != 403:
-                        raise
-                except ValueError:
-                    # Missing/rebound files are not reassigned by names. A future rebind needs review.
+            if store.get("ownership-meta", "checked_revision") != seen_revision:
+                store.put("ownership-meta","checked_revision",seen_revision)
+            candidates = store.documents("ownership", "json_extract(body,'$.sequence')>? ORDER BY json_extract(body,'$.sequence') LIMIT 50", (max(0, after),))
+        rows, cursor = [], after
+        for r in candidates:
+            cursor = r["sequence"]
+            try:
+                row = service.row(r["track_id"], actor)
+                if store.get("ownership", r["track_id"]) != r:
                     continue
-            return {"library_id": store.get("ownership-meta", "identity"), "tracks": rows,
-                    "cursor": cursor, "has_more": len(candidates) == 50}
+                if r["target"] is None or row["id"] == r["file_id"]:
+                    rows.append({k: v for k, v in r.items() if k != "file_id"})
+            except HTTPException as exc:
+                if exc.status_code != 403:
+                    raise
+            except ValueError:
+                # Missing/rebound files are not reassigned by names. A future rebind needs review.
+                continue
+        return {"library_id": store.get("ownership-meta", "identity"), "tracks": rows,
+                "cursor": cursor, "has_more": len(candidates) == 50}
 
     app.include_router(router)

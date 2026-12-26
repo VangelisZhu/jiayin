@@ -1,5 +1,6 @@
 """Member-scoped correction workflow; all public client inputs are untrusted."""
 import hashlib
+import json
 import secrets
 import threading
 from typing import Literal
@@ -75,8 +76,16 @@ class CorrectionService:
         library.correction_guard = self.guard
         # Never silently replay a write after restart.
         for item in store.all("correction"):
-            if item["status"] in {"executing", "approved", "waiting_playback"}:
-                item["status"] = "paused"
+            if item["status"] in {"executing", "approved", "waiting_playback", "queued", "paused"}:
+                job = store.get("job", item.get("job_id", ""), {})
+                if job:
+                    job["correction_id"] = item["id"]
+                    store.put("job", job["id"], job)
+                status = job.get("status")
+                if status not in {"verified", "awaiting_scan", "failed"}:
+                    status = "paused"
+                item.update(status=status, stage={"paused": "重启后已暂停，请检查后继续",
+                    "awaiting_scan": "写入完成，只需扫描与核对", "verified": "已核对", "failed": "文件任务失败"}[status])
                 store.put("correction", item["id"], item)
 
     def remote(self, username, token, salt, method, extra=None):
@@ -97,7 +106,6 @@ class CorrectionService:
             raise HTTPException(503, "音乐服务器暂不可达，请稍后重试") from None
 
     def credentials(self, device):
-        import json
         secret = self.store.secret("device-auth:" + device["id"])
         if not secret:
             raise HTTPException(401, "设备已撤销，请重新连接")
@@ -128,7 +136,7 @@ class CorrectionService:
         if actor:
             a = self.credentials(actor["device"])
             self.remote(actor["member"]["username"], a["token"], a["salt"], "getSong", {"id": server_id})
-        return rows[0]
+        return self.lib.track(rows[0]["id"])
 
     def public(self, item):
         # No paths, file journal, tokens or raw identities leave the client boundary.
@@ -146,6 +154,10 @@ class CorrectionService:
             if value["status"] == "failed":
                 value["error"] = value.get("error") or self.job_error(job)
                 value["stage"] = "执行失败，已停止本次修改"
+            if job.get("updated"):
+                value["updated"] = max(value.get("updated", 0), job["updated"])
+            if value["status"] in {"executing", "queued"} and job.get("stage"):
+                value["stage"] = job["stage"]
         return value
 
     @staticmethod
@@ -175,8 +187,10 @@ class CorrectionService:
         if body.cover and not artwork:
             raise ValueError("所选候选没有可用封面")
         changes, display = [], []
-        with self.lib.operation:
+        with self.lib.operation, self.store.transaction():
             for row in rows:
+                if self.lib.track(row["id"]) != row:
+                    raise ValueError("资料已变化，请重新预览")
                 items = self.lib.draft([row["id"]], values, source="manual") if values else []
                 if artwork:
                     if not items:
@@ -189,6 +203,7 @@ class CorrectionService:
                 if body.translation is not None:
                     items.append(self.lib.lyric_draft(row["id"], body.translation, "资料纠正·译文", translation=True))
                 for c in items:
+                    c["bound_id"] = row["server_id"]
                     c["source"] = candidate["source"] if candidate else "manual"
                     c["evidence"] = [body.candidate_id] if candidate else []
                     self.store.put("change", c["id"], c)
@@ -245,13 +260,17 @@ class CorrectionService:
 
     def submit(self, item_id, actor, background):
         self.writable(actor)
-        with self.lock, self.lib.operation:
+        original = self.owned(item_id, actor)
+        if original["status"] == "draft":
+            for fid in original["file_ids"]:
+                self.row(self.lib.track(fid)["server_id"], actor)
+        with self.lib.operation, self.lock, self.store.transaction():
             item = self.owned(item_id, actor)
             if item["status"] != "draft":
                 return self.public(item)  # idempotent, including duplicate network requests
-            for fid in item["file_ids"]:
-                self.row(self.lib.track(fid)["server_id"], actor)
             direct = not actor or actor["member"]["role"] == "direct"
+            if not actor and item["member_id"] != "admin":
+                raise ValueError("请等待成员自行提交草稿")
             item["status"] = "approved" if direct else "pending"
             item["submitted_at"] = stamp()
             item["approval"] = "direct" if actor and direct else "admin" if not actor else ""
@@ -260,10 +279,10 @@ class CorrectionService:
                 background.add_task(self.execute, item_id)
             return self.public(item)
 
-    def guard(self, change):
+    def guard(self, change, remote=False):
         item = self.store.get("correction", change.get("correction_id", ""))
-        if not item:
-            return
+        if not item or change["id"] not in item.get("accepted_ids", item.get("ids", [])):
+            raise ValueError("缺少有效的审批记录")
         if item["status"] != "executing":
             raise ValueError("修改尚未批准或已停止")
         if item.get("approval") == "admin":
@@ -277,14 +296,26 @@ class CorrectionService:
             own = {field for cid in item.get("accepted_ids", item["ids"]) for previous in [self.store.get("change", cid)] if previous and previous["file_id"] == change["file_id"] and previous["status"] == "applied" for field in previous["values"]}
             if (set(change["values"]) & set(self.lib.track(change["file_id"])["locks"])) - own:
                 raise ValueError("字段在预览后被锁定，请管理员审核")
-        self.row(self.lib.track(change["file_id"])["server_id"], {"member": member, "device": device})
+        if remote:
+            self.row(self.lib.track(change["file_id"])["server_id"], {"member": member, "device": device})
 
     def execute(self, item_id):
         if not self.execution.acquire(blocking=False):
+            with self.store.transaction():
+                item = self.store.get("correction", item_id)
+                if item and item["status"] == "approved":
+                    item.update(status="queued", stage="前一个申请正在处理", updated=stamp())
+                    self.store.put("correction", item_id, item)
             return
         self.active_item = item_id
         try:
             self._execute(item_id)
+        except (ValueError, HTTPException, KeyError, OSError, TypeError):
+            with self.store.transaction():
+                current = self.store.get("correction", item_id)
+                if current and current["status"] in {"queued","waiting_playback","approved","executing"}:
+                    current.update(status="failed", stage="执行前检查失败", error="目标文件或绑定已变化，请核对原申请")
+                    self.store.put("correction", item_id, current)
         finally:
             self.active_item = None
             self.execution.release()
@@ -292,29 +323,42 @@ class CorrectionService:
     def _execute(self, item_id):
         with self.lock:
             item = self.store.get("correction", item_id)
-            if item["status"] not in {"approved", "waiting_playback", "paused", "failed"}:
+            if item["status"] not in {"approved", "waiting_playback", "queued"}:
                 return
-            affected = {self.lib.track(fid)["server_id"] for fid in item["file_ids"]}
-            if any(lease["expires"] > stamp() and affected & set(lease["ids"]) for lease in self.store.all("playback-lease")):
-                item["status"] = "waiting_playback"
-                self.store.put("correction", item_id, item)
+            chosen = item.get("accepted_ids", item["ids"])
+            changes = [self.store.get("change", cid) for cid in chosen]
+            existing = self.store.get("job", item.get("job_id",""), {})
+            remaining = [c for c in changes if not existing.get("results",{}).get(c["id"],{}).get("ok")]
+            if self.lib.occupied(remaining):
+                if item["status"] != "waiting_playback":
+                    item.update(status="waiting_playback", stage="等待播放结束，设备释放后继续", updated=stamp())
+                    self.store.put("correction", item_id, item)
                 return
+            item.setdefault("started", stamp())
+            item["updated"] = stamp()
             item["status"] = "executing"
             item["stage"] = "检查权限与文件版本"
             item.pop("error", None)
             item.pop("message", None)
             self.store.put("correction", item_id, item)
         try:
-            with self.lib.operation:
-                for cid in item.get("accepted_ids", item["ids"]):
-                    self.guard(self.store.get("change", cid))
-                if not item.get("job_id"):
-                    item["stage"] = "记录服务器基线并建立备份"
+            for change in remaining:
+                self.guard(change, remote=True)
+            if not item.get("job_id"):
+                connection = self.store.get("config", "navidrome")
+                item["stage"] = "记录服务器基线并建立备份"
+                self.store.put("correction", item_id, item)
+                self.nd.capture()
+                snapshot = uid()
+                if self.lib.occupied(changes):
+                    item.update(status="waiting_playback", stage="等待播放结束，设备释放后继续")
                     self.store.put("correction", item_id, item)
-                    self.nd.capture()
-                    snapshot = uid()
-                    self.nd.backup_database(snapshot)
-                    job = self.lib.job(item.get("accepted_ids", item["ids"]))
+                    return
+                self.nd.backup_database(snapshot)
+                with self.lib.operation, self.lock, self.store.transaction():
+                    if connection != self.store.get("config", "navidrome"):
+                        raise ValueError("连接已变化，请重新检查申请")
+                    job = self.lib.job(chosen, correction_id=item_id)
                     job["database_backup"] = snapshot + ".sqlite3"
                     self.store.put("job", job["id"], job)
                     self.store.put("server-state-job", job["id"], self.store.get("server-state", "latest"))
@@ -331,6 +375,9 @@ class CorrectionService:
             if item["status"] == "failed":
                 item["stage"] = "执行失败，已停止本次修改"
                 item["error"] = self.job_error(job)
+            if job["status"] in {"waiting_playback", "queued", "paused"}:
+                item["stage"] = job.get("stage", "等待继续")
+            item["updated"] = stamp()
             if item["status"] == "awaiting_scan":
                 item["stage"] = "文件写入完成，等待服务器扫描与核对"
                 try:
@@ -343,7 +390,10 @@ class CorrectionService:
             item["status"] = "failed"
             item["stage"] = "执行失败，已停止本次修改"
             item["error"] = str(exc) if isinstance(exc, ValueError) else "执行未完成，请管理员检查后重试"
-        self.store.put("correction", item_id, item)
+        with self.store.transaction():
+            current = self.store.get("correction", item_id)
+            if current["status"] == "executing":
+                self.store.put("correction", item_id, item)
 
     def scheduler(self):
         while not self.stopped.wait(3):
@@ -351,8 +401,14 @@ class CorrectionService:
                 if device.get("revoked") or device["expires"] < stamp():
                     if self.store.get("secret", "device-auth:" + device["id"]):
                         self.store.delete("secret", "device-auth:" + device["id"])
-            for item in self.store.all("correction"):
-                if item["status"] in {"approved", "waiting_playback"}:
+            for job in self.store.documents("job", "json_extract(body,'$.status') IN ('queued','waiting_playback')"):
+                if not job.get("correction_id") and not self.lib.worker.locked():
+                    try:
+                        self.lib.run(job["id"])
+                    except ValueError:
+                        continue
+            for item in self.store.documents("correction", "json_extract(body,'$.status') IN ('approved','waiting_playback','queued','awaiting_scan')"):
+                if item["status"] in {"approved", "waiting_playback", "queued"}:
                     try:
                         self.execute(item["id"])
                     except Exception:
@@ -361,8 +417,6 @@ class CorrectionService:
                         self.store.put("correction", item["id"], item)
                 elif item["status"] == "awaiting_scan" and item.get("scan_requested") and item.get("next_check", 0) <= stamp() and item.get("verify_attempts", 0) < 3:
                     try:
-                        if self.nd.request("getScanStatus").get("scanStatus", {}).get("scanning"):
-                            continue
                         result = self.nd.verify(item["job_id"])
                         if result and all(r["ok"] for r in result):
                             item["status"] = "verified"
@@ -374,7 +428,13 @@ class CorrectionService:
                         item["verify_attempts"] = item.get("verify_attempts", 0) + 1
                         item["message"] = "自动核对暂未完成，可在任务页手动核对"
                     item["next_check"] = stamp() + 10
-                    self.store.put("correction", item["id"], item)
+                    with self.store.transaction():
+                        current = self.store.get("correction", item["id"])
+                        if current["status"] == "awaiting_scan" and current.get("job_id") == item["job_id"]:
+                            if current.get("message"):
+                                item["message"] = current["message"]
+                            item.update(stage="已核对" if item["status"] == "verified" else "等待核对，未重复写入", updated=stamp())
+                            self.store.put("correction", item["id"], item)
 
 
 def install_corrections(app, store, library, navidrome, transport=None):
@@ -404,7 +464,6 @@ def install_corrections(app, store, library, navidrome, transport=None):
         digest = hashlib.sha256(token.encode()).hexdigest()
         device = {"id": uid(), "digest": digest, "member_id": member_id, "name": body.device, "expires": stamp() + 30 * 86400, "revoked": False}
         store.put("member-token", digest, device)
-        import json
         store.set_secret("device-auth:" + device["id"], json.dumps({"token": body.token, "salt": body.salt}))
         config = store.get("config", "navidrome", {})
         return {"token": token, "member": member, "server": config.get("client_server", config.get("url", "")), "api_version": 2}
@@ -420,7 +479,8 @@ def install_corrections(app, store, library, navidrome, transport=None):
         actor = service.actor(request)
         for sid in body.ids:
             service.row(sid, actor)
-        store.put("playback-lease", actor["device"]["id"], {"ids": body.ids, "expires": stamp() + 45})
+        with library.playback_gate:
+            store.put("playback-lease", actor["device"]["id"], {"ids": body.ids, "expires": stamp() + 45})
         return {"ok": True}
 
     @router.post("/api/member/logout")
@@ -430,6 +490,8 @@ def install_corrections(app, store, library, navidrome, transport=None):
         device["revoked"] = True
         store.put("member-token", device["digest"], device)
         store.delete("secret", "device-auth:" + device["id"])
+        with library.playback_gate:
+            store.delete("playback-lease", device["id"])
         return {"ok": True}
 
     def actor_for(request):
@@ -495,14 +557,86 @@ def install_corrections(app, store, library, navidrome, transport=None):
 
     @router.get("/api/member/corrections")
     @router.get("/api/corrections")
-    def items(request: Request, offset: int = 0, limit: int = 50):
+    def items(request: Request, offset: int = 0, limit: int = 50, page: bool = False,
+              status: str = "", q: str = "", cursor: int = 0, revision: str = ""):
         actor = actor_for(request)
-        rows = [i for i in store.all("correction") if not actor or i["member_id"] == actor["member"]["id"]]
-        if not actor:
-            return [service.public(i) for i in rows]
-        selected = [service.public(i) for i in list(reversed(rows))[max(0, offset):max(0, offset) + min(100, max(1, limit))]]
-        return [{**{k: i[k] for k in ("id", "status", "stage", "error", "message", "review", "at") if k in i},
-                 "preview": [{"title": p["title"], "kind": p["kind"]} for p in i["preview"][:5]]} for i in reversed(selected)]
+        conditions, params = ["kind='correction'"], []
+        if actor:
+            conditions.append("json_extract(body,'$.member_id')=?")
+            params.append(actor["member"]["id"])
+        elif status:
+            states = {"open": ["draft","pending","approved","queued","executing","waiting_playback","awaiting_scan","paused","failed"],
+                      "waiting": ["queued","waiting_playback","awaiting_scan","paused","approved"],
+                      "closed": ["verified","withdrawn","rejected","undone","partly_undone"]}.get(status, [status])
+            conditions.append("json_extract(body,'$.status') IN (" + ",".join("?" for _ in states) + ")")
+            params.extend(states)
+        if q.strip():
+            conditions.append("""(instr(lower(json_extract(body,'$.username')),lower(?)) OR
+                instr(id,?) OR EXISTS(SELECT 1 FROM json_each(documents.body,'$.preview') p
+                WHERE instr(lower(json_extract(p.value,'$.title')),lower(?))))""")
+            params.extend([q.strip()[:100]]*3)
+        if cursor > 0:
+            conditions.append("rowid<?")
+            params.append(cursor)
+        limit = max(1, min(50, limit))
+        with store.lock:
+            token = store.epoch + "-" + str(store.db.total_changes)
+            if not actor and page and token == revision:
+                return {"unchanged": True, "revision": token}
+            fields = ["id","status","job_id","username","approval","error","message","stage","at",
+                      "started","updated","next_check","verify_attempts"]
+            if actor:
+                fields.append("review")
+            projection = ",".join(f"'{k}',json_extract(body,'$.{k}')" for k in fields)
+            records = store.db.execute(f"""SELECT rowid,json_object({projection},
+                'count',json_array_length(body,'$.preview'),
+                'approved_count',json_array_length(body,'$.accepted_ids'),
+                'preview',json((SELECT json_group_array(json_object('title',json_extract(p.value,'$.title'),
+                    'kind',json_extract(p.value,'$.kind'))) FROM json_each(documents.body,'$.preview') p WHERE p.key<5)))
+                FROM documents WHERE """ + " AND ".join(conditions)
+                + " ORDER BY rowid DESC LIMIT ? OFFSET ?", (*params, limit+1, max(0, offset))).fetchall()
+        selected = []
+        for record in records[:limit]:
+            item = service.public({k:v for k,v in json.loads(record[1]).items() if v is not None})
+            keys = ["id", "status", "stage", "error", "message", "at", "progress", "updated", "started"]
+            if not actor:
+                keys.extend(["username", "job_id", "approval", "verify_attempts", "next_check"])
+            brief = {k: item[k][:120] if isinstance(item[k], str) else item[k] for k in keys if k in item}
+            if actor and "review" in item:
+                brief["review"] = item["review"]
+            brief["preview"] = [{"title": p["title"][:70], "kind": p["kind"]} for p in item["preview"][:5 if actor else 2]]
+            if not actor and item["status"] == "waiting_playback":
+                waiting = store.get("correction", item["id"])
+                chosen = waiting.get("accepted_ids",waiting["ids"])
+                selected_ids = {p.get("server_id") for p in waiting["preview"] if p.get("id") in chosen}
+                brief["waiting_devices"] = sum(bool(selected_ids.intersection(d["ids"])) and d["expires"]>stamp()
+                    for d in store.all("playback-lease"))
+            if not actor and item["status"] in {"approved","queued"}:
+                with store.lock:
+                    brief["ahead"] = store.db.execute("""SELECT count(*) FROM documents WHERE kind='correction'
+                        AND rowid<? AND json_extract(body,'$.status') IN ('executing','approved','queued')""",
+                        (record[0],)).fetchone()[0]
+            brief["count"] = item["count"]
+            brief["approved_count"] = item.get("approved_count", 0)
+            selected.append(brief)
+        if not actor and page:
+            return {"items": selected, "revision": token,
+                    "next": records[limit-1][0] if len(records)>limit else None}
+        return selected[::-1]
+
+    @router.get("/api/corrections/{item_id}")
+    def details(item_id: str):
+        item = service.public(service.owned(item_id, None))
+        chosen = item.get("accepted_ids", item["ids"])
+        item["decisions"] = []
+        for cid in item["ids"]:
+            c = store.get("change", cid, {})
+            item["decisions"].append({"id": cid, "selected": cid in chosen, "status": c.get("status"),
+                "values": c.get("values") if cid in chosen else {}, "cover": bool(c.get("artwork") and cid in chosen)})
+        if item.get("job_id"):
+            job = store.get("job", item["job_id"], {})
+            item["verification"] = [r["detail"] for r in job.get("verification", [])]
+        return item
 
     @router.get("/api/member/corrections/{item_id}")
     def item(item_id: str, request: Request):
@@ -510,15 +644,31 @@ def install_corrections(app, store, library, navidrome, transport=None):
 
     @router.post("/api/corrections/{item_id}/review")
     def review(item_id: str, body: Review, background: BackgroundTasks):
-        with service.lock, library.operation:
+        with library.operation, service.lock, store.transaction():
             item = service.owned(item_id, None)
             if item["status"] not in {"pending", "failed", "paused"}:
                 raise ValueError("该申请不在可审核状态")
-            chosen = body.change_ids or item["ids"]
-            if not set(chosen) <= set(item["ids"]):
-                raise ValueError("审核项不属于此申请")
+            if item.get("job_id"):
+                raise ValueError("已有文件任务，请使用继续执行或仅重新核对")
+            if body.accept and "change_ids" in body.model_fields_set and not body.change_ids:
+                raise ValueError("请明确选择至少一项")
+            chosen = body.change_ids or item.get("accepted_ids", item["ids"])
+            if len(set(chosen)) != len(chosen):
+                raise ValueError("审核选项重复")
+            if body.accept and not chosen:
+                raise ValueError("没有可执行的审核项")
+            if not set(chosen) <= set(item.get("accepted_ids", item["ids"])):
+                raise ValueError("审核项与原申请不一致")
+            if body.accept:
+                for cid in chosen:
+                    change = store.get("change", cid, {})
+                    if change.get("correction_id") != item_id or change.get("status") != "draft":
+                        raise ValueError("草稿与申请不一致，请刷新")
+                chosen = [cid for cid in item["ids"] if cid in chosen]
             narrowed = {}
             if body.accept:
+                if "fields" in body.model_fields_set and set(body.fields) != set(chosen):
+                    raise ValueError("明确选择字段时需逐项确认")
                 for cid, fields in body.fields.items():
                     c = store.get("change", cid)
                     if cid not in chosen or not c or c["status"] != "draft" or not set(fields) <= set(c["values"]) | ({"cover"} if c.get("artwork") else set()):
@@ -541,7 +691,9 @@ def install_corrections(app, store, library, navidrome, transport=None):
                         c.pop("artwork", None)
                     store.put("change", cid, c)
             item["review"] = {"reason": body.reason, "at": stamp(), "accepted_ids": chosen if body.accept else [], "fields": {k: sorted(v) for k, v in narrowed.items()}}
-            item["accepted_ids"] = chosen
+            item["accepted_ids"] = chosen if body.accept else []
+            item["updated"] = stamp()
+            item["stage"] = "已批准，等待执行" if body.accept else "已拒绝"
             item["approval"] = "admin"
             item["status"] = "approved" if body.accept else "rejected"
             store.put("correction", item_id, item)
@@ -554,6 +706,26 @@ def install_corrections(app, store, library, navidrome, transport=None):
                 background.add_task(service.execute, item_id)
             return service.public(item)
 
+    @router.post("/api/corrections/{item_id}/withdraw")
+    @router.post("/api/member/corrections/{item_id}/withdraw")
+    def withdraw(item_id: str, request: Request):
+        actor = actor_for(request)
+        with library.operation, service.lock, store.transaction():
+            item = service.owned(item_id, actor)
+            if item["status"] not in {"draft", "pending", "waiting_playback", "approved", "paused", "queued"}:
+                raise ValueError("任务已经开始，请核对文件记录")
+            for cid in item["ids"]:
+                c = store.get("change", cid)
+                if c.get("effects") or c["status"] not in {"draft", "queued", "rejected"}:
+                    raise ValueError("存在已写入或暂存项，不可直接撤回")
+                store.put("change", cid, {**c, "status": "rejected"})
+            if item.get("job_id"):
+                job = store.get("job", item["job_id"])
+                store.put("job", job["id"], {**job, "status": "withdrawn"})
+            item.update(status="withdrawn", stage="已撤回，未写入文件", updated=stamp())
+            store.put("correction", item_id, item)
+            return service.public(item)
+
     @router.get("/api/members")
     def members():
         return [{**m, "devices": [{k: d[k] for k in ("id", "name", "revoked", "expires")} for d in store.all("member-token") if d["member_id"] == m["id"]]} for m in store.all("member")]
@@ -562,9 +734,12 @@ def install_corrections(app, store, library, navidrome, transport=None):
     def retry(item_id: str, background: BackgroundTasks):
         with service.lock:
             item = service.owned(item_id, None)
-            if item["status"] not in {"failed", "paused"} or not item.get("job_id"):
+            if item["status"] not in {"failed", "paused"} or not item.get("approval"):
                 raise ValueError("此任务需先审核，或重新生成修改预览")
-            item["approval"], item["status"] = "admin", "approved"
+            if item.get("job_id") and store.get("job", item["job_id"], {}).get("status") not in {"failed", "paused"}:
+                raise ValueError("文件任务已结束，只需重新核对")
+            item.update(approval="admin", status="approved", stage="已批准，等待执行", updated=stamp())
+            item.pop("error", None)
             store.put("correction", item_id, item)
             background.add_task(service.execute, item_id)
         return service.public(item)

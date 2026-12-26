@@ -40,6 +40,23 @@ def sha(path: Path):
     return h.hexdigest()
 
 
+def sidecars(audio: Path):
+    # Treat brackets and other glob characters in music titles literally.
+    prefix = audio.stem + "."
+    return sorted(p for p in audio.parent.iterdir()
+                  if p.name.casefold().startswith(prefix.casefold()) and p.suffix.lower() == ".lrc" and p.is_file())
+
+
+def check_lyric_owner(audio: Path, lyric: Path):
+    if not audio.parent.is_dir():
+        return
+    for other in audio.parent.iterdir():
+        if other == audio or other.suffix.lower() not in EXTENSIONS | {".ape", ".wma"}:
+            continue
+        if lyric.name.casefold().startswith(other.stem.casefold() + "."):
+            raise ValueError("歌词可能由多首歌曲共用，需先核对文件名")
+
+
 def safe_path(root: Path, relative: str, must_exist=True):
     # Reject traversal and links before resolving; Windows drive names are also forbidden on Linux.
     parts = PurePosixPath(relative.replace("\\", "/")).parts
