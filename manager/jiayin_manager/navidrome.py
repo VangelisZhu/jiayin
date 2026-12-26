@@ -91,12 +91,12 @@ class Navidrome:
         updates = []
         mapped = 0
         for row in self.store.all("track"):
-            if row.get("missing"):
+            if row.get("missing") or row.get("read_error"):
                 continue
             candidates = physical.get(row["path"], []) if physical is not None else by_path.get(row["path"], [])
             if physical is not None:
                 candidates = [s for s in candidates if s.get("size") == row["size"]]
-            if not candidates and row.get("server_id"):
+            if physical is None and not candidates and row.get("server_id"):
                 candidates = [by_id[row["server_id"]]] if row["server_id"] in by_id else []
             # Paths may be virtual. Do not infer identity from title/artist alone.
             if len(candidates) != 1 or abs(candidates[0].get("duration", 0) - row["duration"]) > 3:

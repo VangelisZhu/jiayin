@@ -10,7 +10,8 @@ from pathlib import Path
 
 from mutagen import MutagenError
 
-from .files import EXTENSIONS, audio_hash, broken, read_metadata, safe_path, sha, target_path, write_metadata, write_artwork
+from .media_check import classify, FormatMismatch
+from .files import READ_ONLY, EXTENSIONS, audio_hash, broken, read_metadata, safe_path, sha, target_path, write_metadata, write_artwork
 from .models import checked_values
 from .store import stamp
 from .catalog import file_stamp, inspect_file, release_key
@@ -77,54 +78,105 @@ class LibraryManager:
         if self.occupied(changes):
             raise PlaybackWait()
 
+    def _read_entry(self, relative, old, full):
+        path = safe_path(self.root, relative)
+        signature = file_stamp(path)
+        unchanged = (not full and old.get("stamp") == signature
+                     and not old.get("read_error") and not old.get("missing"))
+        # Reclassify possible videos once even on upgrade from older indexes.
+        if unchanged and (old.get("media_checked") or path.suffix.lower() not in {".m4a", ".mp4", ".asf", ".wma"}):
+            return old
+        if classify(path) == "video":
+            if signature != file_stamp(path):
+                raise ValueError("扫描期间文件变化")
+            return None
+        metadata, duration = read_metadata(path)
+        inspection = inspect_file(path)
+        file_hash = sha(path)
+        if signature != file_stamp(path):
+            raise ValueError("扫描期间文件变化")
+        return {**old, "stamp": signature, "inspection": inspection, "id": old.get("id") or uid(),
+                "path": relative, "metadata": metadata, "duration": duration, "hash": file_hash,
+                "size": signature[0][0], "media_checked": True, "missing": False, "read_error": "",
+                "scan_verified": old.get("scan_verified", False) and old.get("hash") == file_hash,
+                "scanned_at": stamp(), "locks": old.get("locks", [])}
+
+    def _scan_entry(self, relative, old, full, errors, videos):
+        try:
+            row = self._read_entry(relative, old, full)
+        except (ValueError, OSError, UnicodeError, MutagenError, EOFError) as exc:
+            issue = {"path": relative, "error": type(exc).__name__}
+            if isinstance(exc, FormatMismatch):
+                issue["reason"] = str(exc)
+            errors.append(issue)
+            if old and not old.get("missing"):
+                self.store.put("track", old["id"], {**old, "read_error": issue["error"]})
+            return False
+        if row is None:
+            videos.append(relative)
+            if old and not old.get("video"):
+                self.store.put("track", old["id"], {**old, "missing": True, "video": True, "read_error": ""})
+            return False
+        if row is not old:
+            row.pop("video", None)
+            self.store.put("track", row["id"], row)
+        return True
+
+    def rescan_one(self, relative):
+        if not relative or any(not part or part.startswith(".") for part in relative.split("/")) or (
+                "\\" in relative or Path(relative).suffix.lower() not in EXTENSIONS):
+            raise ValueError("请从曲库中选择有效文件")
+        with self.operation:
+            prior = self.store.documents("track", "json_extract(body,'$.path')=?", (relative,))
+            scan = self.store.get("scan", "latest", {})
+            videos = list(scan.get("videos", []))
+            errors = list(scan.get("errors", []))
+            if len(prior) > 1 or not (prior or relative in videos or any(e["path"] == relative for e in errors)):
+                raise ValueError("文件未登记或路径重复，请重新体检")
+            safe_path(self.root, relative)
+            errors = [e for e in errors if e["path"] != relative]
+            videos = [p for p in videos if p != relative]
+            with self.store.transaction():
+                ok = self._scan_entry(relative, prior[0] if prior else {}, True, errors, videos)
+                count = self.store.db.execute(
+                    "SELECT count(*) FROM documents WHERE kind='track' AND NOT coalesce(json_extract(body,'$.missing'),0)"
+                ).fetchone()[0]
+                self.store.put("scan", "latest", {**scan, "rechecked_at": stamp(), "count": count,
+                                                  "errors": errors, "videos": videos})
+            return {"status": "audio" if ok else "video" if relative in videos else "error"}
+
     def scan(self, progress=None, full=False):
         with self.operation:
             prior = {r["path"]: r for r in self.store.all("track")}
-            seen, errors = set(), []
-            unreadable = []
+            seen, errors, videos, unreadable = set(), [], [], []
+            count = 0
             for folder, dirs, files in os.walk(self.root, followlinks=False, onerror=unreadable.append):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink()]
                 for name in files:
-                    if name.startswith(".") or Path(name).suffix.lower() not in EXTENSIONS | {".ape"}:
+                    if name.startswith(".") or Path(name).suffix.lower() not in EXTENSIONS:
                         continue
                     relative = (Path(folder) / name).relative_to(self.root).as_posix()
-                    try:
-                        path = safe_path(self.root, relative)
-                        old = prior.get(relative, {})
-                        signature = file_stamp(path)
-                        if not full and not old.get("read_error") and not old.get("missing") and old.get("stamp") == signature:
-                            seen.add(relative)
-                            if progress and (len(seen) + len(errors)) % 10 == 0:
-                                progress(len(seen), len(errors))
-                            continue
-                        metadata, duration = read_metadata(path)
-                        inspection = inspect_file(path)
-                        file_hash = sha(path)
-                        if signature != file_stamp(path):
-                            raise ValueError("扫描期间文件变化")
-                        row = {**old, "stamp": signature, "inspection": inspection, "id": old.get("id", uid()), "path": relative, "metadata": metadata,
-                               "duration": duration, "hash": file_hash, "size": path.stat().st_size,
-                               "scan_verified": old.get("scan_verified", False) and old.get("hash") == file_hash,
-                               "missing": False, "read_error": "", "scanned_at": stamp(), "locks": old.get("locks", [])}
-                        self.store.put("track", row["id"], row)
-                        seen.add(relative)
-                    except (ValueError, OSError, UnicodeError, MutagenError, EOFError) as exc:
-                        errors.append({"path": relative, "error": type(exc).__name__})
-                    if progress and (len(seen) + len(errors)) % 10 == 0:
-                        progress(len(seen), len(errors))
-            failed = {e["path"]: e["error"] for e in errors}
-            uncertain = bool(unreadable or (prior and not seen))
+                    seen.add(relative)
+                    if self._scan_entry(relative, prior.get(relative, {}), full, errors, videos):
+                        count += 1
+                    if progress and len(seen) % 10 == 0:
+                        progress(count, len(errors))
+            uncertain = bool(unreadable or (prior and not count and not videos))
             if uncertain:
                 errors.append({"path": "", "error": "目录不可达或空挂载，保留原曲库"})
+                last = self.store.get("scan", "latest", {})
+                videos.extend(p for p in last.get("videos", []) if p not in seen)
+                errors.extend(e for e in last.get("errors", []) if e["path"] and e["path"] not in seen)
             for relative, row in prior.items():
-                if relative not in seen:
-                    if relative in failed or uncertain:
-                        row["read_error"] = failed.get(relative, "目录暂时不可读")
+                if relative not in seen and not row.get("missing"):
+                    if uncertain:
+                        row["read_error"] = "目录暂时不可读"
                     else:
                         row["missing"] = True
                     self.store.put("track", row["id"], row)
-            self.store.put("scan", "latest", {"at": stamp(), "count": len(seen), "errors": errors})
-            return {"count": len(seen), "errors": errors}
+            result = {"count": count, "errors": errors, "videos": sorted(videos)}
+            self.store.put("scan", "latest", {"at": stamp(), **result})
+            return result
 
     def findings(self, refresh=False):
         # Only one request may inspect sidecars. Page navigation must not launch
@@ -145,6 +197,8 @@ class LibraryManager:
     def _inspect_findings(self):
         findings, albums = [], defaultdict(list)
         for row in self.store.all("track"):
+            if row.get("video"):
+                continue
             if row.get("read_error"):
                 findings.append({"file_id": row["id"], "kind": "unreadable", "detail": "暂时无法读取，恢复后请重新体检"})
                 continue
@@ -190,8 +244,8 @@ class LibraryManager:
         return findings
 
     def draft(self, ids, values, lock=True, source="manual", evidence=None):
-        if any(self.track(i)["path"].lower().endswith(".ape") for i in ids):
-            raise ValueError("APE 当前仅供查看")
+        if any(self.track(i)["path"].lower().endswith(READ_ONLY) for i in ids):
+            raise ValueError("APE 和 WMA 当前仅供查看")
         values = dict(values)
         if "artists" in values:
             values.setdefault("artist_credit", " / ".join(values["artists"]))
@@ -225,8 +279,8 @@ class LibraryManager:
         changes, destinations = [], set()
         for file_id in dict.fromkeys(ids):
             row = self.track(file_id)
-            if row["path"].lower().endswith(".ape"):
-                raise ValueError("APE 当前仅供查看")
+            if row["path"].lower().endswith(READ_ONLY):
+                raise ValueError("APE 和 WMA 当前仅供查看")
             if not row.get("scan_verified"):
                 raise ValueError("请先完成此曲目的服务器扫描与身份核对，再生成目录迁移")
             destination = target_path(row)
@@ -245,8 +299,8 @@ class LibraryManager:
 
     def artwork_draft(self, file_id, asset):
         row = self.track(file_id)
-        if row["path"].lower().endswith(".ape"):
-            raise ValueError("APE 当前仅供查看")
+        if row["path"].lower().endswith(READ_ONLY):
+            raise ValueError("APE 和 WMA 当前仅供查看")
         change = {"id": uid(), "file_id": file_id, "kind": "artwork", "path": row["path"],
                   "before_hash": row["hash"], "before": {"cover": "当前内嵌封面"}, "values": {},
                   "artwork": asset, "lock": False, "source": "manual", "evidence": [], "origin_version": 20, "status": "draft", "at": stamp()}
@@ -257,8 +311,8 @@ class LibraryManager:
         if not isinstance(text, str) or not text.strip() or len(text.encode()) > 1024 * 1024 or broken(text):
             raise ValueError("歌词为空、过长或仍含损坏字符")
         row = self.track(file_id)
-        if row["path"].lower().endswith(".ape"):
-            raise ValueError("APE 当前仅供查看")
+        if row["path"].lower().endswith(READ_ONLY):
+            raise ValueError("APE 和 WMA 当前仅供查看")
         audio = safe_path(self.root, row["path"])
         path = audio.with_suffix(".zh.lrc" if translation else ".lrc")
         safe_path(self.root, path.relative_to(self.root).as_posix(), False)
@@ -432,8 +486,8 @@ class LibraryManager:
         row = self.track(change["file_id"])
         if change["kind"] == "lyrics":
             self._check_lyric_target(change, row)
-        if row["path"].lower().endswith(".ape"):
-            raise ValueError("APE 当前仅供查看")
+        if row["path"].lower().endswith(READ_ONLY):
+            raise ValueError("APE 和 WMA 当前仅供查看")
         if change.get("effects"):
             self._recover(change)
             return

@@ -1,5 +1,5 @@
-import {studio} from './studio.js?v=20';
-import {initCorrections,membersPage,correctionsPage,sourceCorrection,sourcesPage} from './corrections-ui.js?v=preview20';
+import {studio} from './studio.js?v=21';
+import {initCorrections,membersPage,correctionsPage,sourceCorrection,sourcesPage} from './corrections-ui.js?v=preview21';
 const $ = s => document.querySelector(s);
 const state = {page:'overview',libraryView:'songs',groupOffset:0,selected:new Set(),q:'',issue:'',offset:0,filterIds:[],tracks:[],summary:{},changes:new Set()};
 const names={title:'歌名',artists:'歌曲歌手',artist_credit:'显示署名',album:'专辑',album_artists:'专辑歌手',artist_ids:'歌手 MusicBrainz ID',album_artist_ids:'专辑歌手 MusicBrainz ID',genres:'曲风',date:'发行日期',original_date:'首次发行日期',track:'曲序',disc:'碟号',language:'语种',region:'整理地区',album_version:'专辑版本',recording_id:'MusicBrainz 录音 ID',release_id:'发行 ID',release_track_id:'发行曲目 ID',compilation:'合集',lyrics:'歌词',path:'路径'};
@@ -38,7 +38,7 @@ async function api(path,method='GET',body){
 function field(label,input,help){return el('label',{class:'field'},el('span',{},label),input,help?el('small',{},help):null);}
 function dialog(title,body,footer=[]){const d=$('#drawer');d.replaceChildren(el('div',{class:'dialoghead'},el('h2',{id:'dialog-title'},title),button('关闭',()=>d.close())),body,el('div',{class:'dialogfoot'},footer));if(!d.open)d.showModal();return d;}
 function login(){state.authRequired=true;const input=el('input',{type:'password',autocomplete:'current-password',required:true,'aria-label':'管理员密码'});const form=el('form',{class:'login',onsubmit:e=>{e.preventDefault();act(async()=>{await api('login','POST',{password:input.value});await render();});}},el('div',{class:'brand'},'家音'),el('h1',{},'整理每一份喜欢'),text('登录你的 NAS 曲库管理后台。首次启动使用部署时设置的管理员密码。'),field('管理员密码',input),el('button',{class:'primary',type:'submit'},'登录'));$('#app').replaceChildren(form);input.focus();}
-function shell(title,subtitle,content,top=[]){const nav=[['overview','曲库体检'],['studio','整理工作台'],['library','歌曲与专辑'],['artists','歌手关系'],['corrections','资料纠正与审核'],['members','成员与权限'],['sources','资料来源'],['advice','AI 建议'],['directory','分类与目录'],['jobs','任务与回退'],['settings','连接与 AI 设置']];$('#app').replaceChildren(el('div',{class:'shell'},el('aside',{class:'sidebar'},el('div',{class:'brand'},'家音'),el('div',{class:'subbrand'},'音乐在家，井然有序'),nav.map(([id,label])=>el('button',{class:state.page===id?'active':'',onclick:()=>go(id)},label)),el('div',{class:'foot'},'先预览，再应用。',el('br'),'每次修正都有来处。',button('退出管理',async()=>{await api('logout','POST',{});login();}))),el('main',{},el('header',{class:'pagehead'},el('div',{},el('p',{class:'eyebrow'},'家音 / LIBRARY MANAGER'),el('h1',{},title),text(subtitle)),actions(top)),content)));}
+function shell(title,subtitle,content,top=[]){const nav=[['overview','曲库体检'],['health','曲库健康检查'],['studio','整理工作台'],['library','歌曲与专辑'],['artists','歌手关系'],['corrections','资料纠正与审核'],['members','成员与权限'],['sources','资料来源'],['advice','AI 建议'],['directory','分类与目录'],['jobs','任务与回退'],['settings','连接与 AI 设置']];$('#app').replaceChildren(el('div',{class:'shell'},el('aside',{class:'sidebar'},el('div',{class:'brand'},'家音'),el('div',{class:'subbrand'},'音乐在家，井然有序'),nav.map(([id,label])=>el('button',{class:state.page===id?'active':'',onclick:()=>go(id)},label)),el('div',{class:'foot'},'先预览，再应用。',el('br'),'每次修正都有来处。',button('退出管理',async()=>{await api('logout','POST',{});login();}))),el('main',{},el('header',{class:'pagehead'},el('div',{},el('p',{class:'eyebrow'},'家音 / LIBRARY MANAGER'),el('h1',{},title),text(subtitle)),actions(top)),content)));}
 async function go(page){state.page=page;await act(render);}
 function navigationGuard(){const revision=state.renderRevision;return()=>revision===state.renderRevision;}
 async function render({background=false}={}){
@@ -47,10 +47,11 @@ async function render({background=false}={}){
  const revision=state.renderRevision=(state.renderRevision||0)+1;
  state.renderPending=revision;state.authRequired=false;
  const page=state.page;
- const title=({overview:'曲库体检',studio:'整理工作台',library:'歌曲与专辑',artists:'歌手关系',corrections:'资料纠正与审核',members:'成员与权限',sources:'资料来源',advice:'AI 建议',directory:'分类与目录',jobs:'任务与回退',settings:'连接与 AI 设置'})[page];
+ const title=({overview:'曲库体检',health:'曲库健康检查',studio:'整理工作台',library:'歌曲与专辑',artists:'歌手关系',corrections:'资料纠正与审核',members:'成员与权限',sources:'资料来源',advice:'AI 建议',directory:'分类与目录',jobs:'任务与回退',settings:'连接与 AI 设置'})[page];
  if(!background)shell(title,'正在加载…',el('section',{class:'panel','aria-busy':'true'},text('正在读取页面内容，请稍候。')));
  try{
   if(page==='studio')return await studio({api,el,text,button,actions,dialog,shell,go,names,trackTable,state,current:navigationGuard(),notice,edit,analyzeSelected});
+  if(page==='health')return await healthPage(navigationGuard());
   if(page==='overview'){
    const force=state.forceSummary;state.forceSummary=false;
    const summary=await api(force?'summary?refresh=true':'summary');
@@ -86,7 +87,7 @@ function trackTable(rows){
    el('td',{},t.metadata.artists.join(' / ')||'未知',el('small',{},'专辑歌手：'+(t.metadata.album_artists.join(' / ')||'未填写'))),
    el('td',{},t.metadata.album||'未填写',el('small',{},[t.metadata.date,t.metadata.album_version].filter(Boolean).join(' · '))),
    el('td',{},t.metadata.genres.join(' / ')||'缺少曲风',el('small',{},[t.metadata.language,t.metadata.region].filter(Boolean).join(' · ')||'语种 / 地区未填写')),
-   el('td',{},actions(button('编辑',()=>edit([t])),button('歌词',()=>lyric(t)),button('QQ / 网易云',()=>sourceCorrection(t)),button('资料',()=>evidence(t)),button('身份',()=>binding(t)))))
+   el('td',{},actions(t.inspection?.read_only?badge('只读格式'):button('编辑',()=>edit([t])),button('歌词',()=>lyric(t)),button('QQ / 网易云',()=>sourceCorrection(t)),button('资料',()=>evidence(t)),button('身份',()=>binding(t)),button('复查',()=>recheckFile(t.path,navigationGuard())))))
  }));
  return el('div',{class:'tablebox'},el('table',{},head,body),rows.length?null:el('div',{class:'empty'},'没有符合条件的歌曲。'));
 }
@@ -130,4 +131,57 @@ async function groupBrowser(kind){
   dialog(g.name,el('div',{},text([g.date,g.version,g.album_artists.join(' / ')].filter(Boolean).join(' · ')),trackTable(rows)),[button('选择本组并编辑',()=>{state.selected=new Set(g.ids);$('#drawer').close();return editSelected();},true)]);
  })},el('strong',{},g.name),el('small',{},g.ids.length+' 首 · '+[g.date,g.version,kind==='albums'?g.album_artists.join(' / '):'演唱者关系'].filter(Boolean).join(' · '))));
  return el('section',{class:'panel'},el('h2',{},kind==='artists'?'演唱者与参与作品':'按发行版本查看专辑'),text(kind==='artists'?'明确的多值署名分别列出；不会按符号强行拆分乐队名。':'同名不同发行、原专辑与精选集分别保留。进入专辑可统一修正署名、日期和曲序。'),el('div',{class:'groupgrid'},cards),el('div',{class:'pagination'},button('上一组',()=>{state.groupOffset=Math.max(0,state.groupOffset-100);return render();}),text((state.groupOffset+1)+'–'+Math.min(state.groupOffset+100,result.total)+' / '+result.total),button('下一组',()=>{if(state.groupOffset+100<result.total)state.groupOffset+=100;return render();})));
+}
+
+
+async function recheckFile(path, current) {
+ const result = await api('library-health/recheck','POST',{path});
+ if (!current()) return;
+ notice(({audio:'已更新此歌曲的本地索引',video:'已归入视频，保留原文件',error:'仍有读取异常，请查看曲库健康检查'})[result.status]);
+ await render();
+}
+
+async function healthPage(current) {
+ const data = await api('library-health');
+ if (!current()) return;
+ const labels = {file:'读取与格式',index:'索引与绑定',remote:'仅服务器或未核实',video:'视频文件'};
+ const issues = data.issues;
+ const count = issues.filter(x=>x.kind!=='video').length;
+ const summary = data.remote==null ? '尚未连接 Navidrome，仅显示本地检查结果'
+  : data.physical ? '按实际路径、ID、大小和时长核对' : '未挂载数据库，仅按已绑定的 ID、大小和时长核对';
+ const cards=el('div',{class:'stats'},[['后台歌曲',data.local],['Navidrome',data.remote],['已匹配',data.matched],['待核对',count]]
+  .map(([title,n])=>el('div',{class:'stat'},el('span',{class:'muted'},title),el('strong',{},n??'—'))));
+ const results=el('section',{class:'panel health-results','aria-live':'polite'});
+ const filters=actions();
+ let selected='all',limit=50;
+ const tabs=[];
+ function show() {
+  const shown=issues.filter(x=>selected==='all'||x.kind===selected);
+  for(const [kind,b] of tabs)b.setAttribute('aria-pressed',String(kind===selected));
+  results.replaceChildren(el('h2',{},selected==='all'?'核对明细':labels[selected]));
+  if(!shown.length)results.append(text(!data.scanned_at?'请先在曲库体检中运行一次只读体检。':'本次检查未发现此类问题。'));
+  for(const item of shown.slice(0,limit)){
+   const details=el('div',{},badge(labels[item.kind],item.kind!=='video'),el('strong',{class:'health-path'},item.path||'音乐目录'),text(item.detail));
+   const b=item.retry?button('复查此文件',()=>recheckFile(item.path,current)):null;
+   if(b)b.setAttribute('aria-label','复查此文件 '+item.path);
+   results.append(el('div',{class:'health-row'},details,b));
+  }
+  if(shown.length>limit)results.append(button('再显示 50 条',()=>{limit+=50;show();}));
+ }
+ for(const [kind,label] of Object.entries({all:'全部',...labels})){
+  const b=button(label+' '+issues.filter(x=>kind==='all'||x.kind===kind).length,()=>{selected=kind;limit=50;show();});
+  tabs.push([kind,b]);filters.append(b);
+ }
+ show();
+ function exportReport(){
+  const cell=v=>{let s=String(v??'');if(/^[\s]*[=+@-]|^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};
+  const rows=[['类别','文件或歌曲','说明'],...issues.map(x=>[labels[x.kind],x.path,x.detail])];
+  const link=el('a',{download:'曲库健康检查.csv'});
+  link.href=URL.createObjectURL(new Blob(['\ufeff',rows.map(row=>row.map(cell).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+  link.click();setTimeout(()=>URL.revokeObjectURL(link.href),10000);
+ }
+ const stamp=data.scanned_at?new Date(data.scanned_at*1000).toLocaleString():'尚未体检';
+ shell('曲库健康检查',summary,el('div',{},cards,
+  el('section',{class:'panel'},text('上次体检　'+stamp+'。复查只更新本地记录，不修改音乐或自动绑定。更换文件名后请重新运行只读体检。'),filters),results),
+  [button('导出报告',exportReport),button('重新检查',()=>render(),true)]);
 }

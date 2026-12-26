@@ -18,3 +18,12 @@
 .review-card .warn, #drawer [role=alert] {color:#a73922}
 @media(prefers-color-scheme:dark){.review-card .warn,#drawer [role=alert]{color:#ffae94}}
 @media(max-width:540px){.review-card button,.actions input[type=search]{min-height:44px;max-width:100%}}
+
+.sidebar{overflow:auto}
+.health-row{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:18px 0;border-top:1px solid var(--line)}
+.health-row>div{min-width:0;overflow-wrap:anywhere}
+.health-row button{flex:none}
+.health-path{display:block;margin-top:7px;font-weight:600}
+.health-row p{margin:4px 0 0}
+.actions button[aria-pressed=true]{color:var(--surface);background:var(--accent);border-color:var(--accent)}
+@media(max-width:640px){.health-row{flex-direction:column;align-items:stretch;gap:10px}}

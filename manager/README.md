@@ -1,5 +1,14 @@
 # 家音曲库管理
 
+## preview.21 曲库健康检查
+
+「曲库健康检查」比较上次本地体检和当前连接账户可见的歌曲。已挂载只读 Navidrome 数据库时，还会核对实际路径、大小、时长和歌曲 ID。未挂载时仅按已绑定 ID 对账。检查不会启动服务器扫描，也不会自动绑定。
+
+- 升级后先执行一次「曲库体检 → 只读体检」。MP4、M4A、ASF 和 WMA 会通过 ffprobe 区分视频和音频。带视频轨的文件单列保留，内嵌封面不算视频。已有轨道的检查结果在文件未变化时复用。
+- WMA 和 ASF 支持只读查看，APE 保持只读。识别 ID3 后误标为 MP3 的 ASF。单个损坏文件不会中止整库扫描。使用源码部署时需同时安装 ffmpeg 和 ffprobe，可设置 JIAYIN_FFPROBE。
+- 「复查此文件」重新读取已登记路径，更新本地索引。改名或新增文件后请重新体检。确认服务器完成扫描后，在连接页核对身份，再回到健康检查页刷新。导出的 CSV 可能包含私人曲库路径，请妥善保存。
+- 使用原始音质和离线下载时，终端需要能解码源格式。若终端不支持 WMA，在线听歌时可选择服务器转码。扫描器不会自动改名、转码、替换或删除任何文件。
+
 ## preview.20 后台升级
 
 兼容 preview.19 手机端。本次更新只替换管理后台。先在测试副本验证，不要将两个容器同时连接到同一可写曲库。
@@ -61,10 +70,10 @@ preview.14 新增独立的[作品归属审核](../docs/OWNERSHIP.md)：手机个
 
 升级前停止文件任务并备份整个私有数据目录（包括数据库、密钥、备份和封面暂存），然后替换镜像并保留原挂载。新增记录使用现有 SQLite 文档存储，不把索引合并成巨大字段。不要让两个后台进程同时管理同一数据目录。回退版本前恢复升级前的数据目录副本，不用旧版解释新版未完成任务。
 
-Release 提供 Linux amd64 离线镜像 `jiayin-manager-preview.20-amd64.tar.gz`；导入后镜像名为 `jiayin-manager:0.1-preview20`。ARM NAS 请使用源码构建，不把 amd64 镜像当作原生 ARM 镜像运行。使用 `compose.image.yaml` 可部署已导入的镜像；默认 `compose.yaml` 支持源码构建。
+Release 提供 Linux amd64 离线镜像 `jiayin-manager-preview.21-amd64.tar.gz`；导入后镜像名为 `jiayin-manager:0.1-preview21`。ARM NAS 请使用源码构建，不把 amd64 镜像当作原生 ARM 镜像运行。使用 `compose.image.yaml` 可部署已导入的镜像；默认 `compose.yaml` 支持源码构建。
 
 ```sh
-docker load -i jiayin-manager-preview.20-amd64.tar.gz
+docker load -i jiayin-manager-preview.21-amd64.tar.gz
 docker compose -f compose.image.yaml -f compose.navidrome-backup.yaml up -d
 ```
 

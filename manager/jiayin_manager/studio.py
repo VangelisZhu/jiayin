@@ -79,8 +79,8 @@ def compare_album(rows, candidate):
 
         if "album_artists" in proposed and (m["album_artist_ids"] or "album_artist_ids" in r["locks"]):
             reasons.append("已有专辑歌手身份需保留")
-        if r["path"].lower().endswith(".ape"):
-            reasons.append("APE 只读")
+        if r.get("inspection", {}).get("read_only") or r["path"].lower().endswith((".ape", ".asf", ".wma")):
+            reasons.append("此音频格式仅供查看")
         result.append({"id": r["id"], "title": m["title"], "duration": r["duration"], "track": m["track"],
                        "candidate": hit, "reasons": reasons, "values": proposed})
     missing = [t["title"] for t in tracks if norm(t["title"]) not in local]
@@ -93,7 +93,7 @@ def compare_album(rows, candidate):
             [(r["id"], r["hash"], r["locks"]) for r in rows])}
 
 
-VERSION = "preview.20"
+VERSION = "preview.21"
 
 
 @lru_cache(maxsize=1)

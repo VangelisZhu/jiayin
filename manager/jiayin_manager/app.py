@@ -54,6 +54,10 @@ class ServerConfig(StrictModel):
     password: str = Field(min_length=1, max_length=1000)
 
 
+class Recheck(StrictModel):
+    path: str = Field(min_length=1, max_length=4096)
+
+
 class Binding(StrictModel):
     file_id: str
     server_id: str
@@ -175,6 +179,19 @@ def create_app(root=None, data=None, password=None, transport=None):
     @app.get("/health")
     def health():
         return {"ok": True}
+
+    @app.get("/api/library-health")
+    def library_health():
+        from .health import report
+        if any(t["status"] == "running" and t["kind"] == "scan" for t in store.all("task")):
+            raise ValueError("曲库体检正在进行，请稍后再检查")
+        return report(library, navidrome)
+
+    @app.post("/api/library-health/recheck")
+    def recheck_file(body: Recheck):
+        if library.worker.locked() or any(t["status"] == "running" and t["kind"] == "scan" for t in store.all("task")):
+            raise ValueError("文件任务正在进行，请稍后重试")
+        return library.rescan_one(body.path)
 
     @app.get("/api/summary")
     def summary(refresh: bool = False):

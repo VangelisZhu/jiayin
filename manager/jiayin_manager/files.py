@@ -11,9 +11,11 @@ from mutagen.id3 import ID3, Frames, TXXX
 from mutagen.mp4 import MP4, MP4FreeForm
 
 from .models import Metadata
+from .media_check import ASF, asf_metadata, check_format
 
 
-EXTENSIONS = {".mp3", ".flac", ".m4a", ".mp4", ".ogg", ".opus", ".wav", ".aiff", ".aif"}
+READ_ONLY = (".ape", ".wma", ".asf")
+EXTENSIONS = {*READ_ONLY, ".mp3", ".flac", ".m4a", ".mp4", ".ogg", ".opus", ".wav", ".aiff", ".aif"}
 TEXT_TAGS = {
     "title": ("TIT2", "title", "\xa9nam"), "artist_credit": ("TPE1", "artist", "\xa9ART"),
     "album": ("TALB", "album", "\xa9alb"), "date": ("TDRC", "date", "\xa9day"),
@@ -51,7 +53,7 @@ def check_lyric_owner(audio: Path, lyric: Path):
     if not audio.parent.is_dir():
         return
     for other in audio.parent.iterdir():
-        if other == audio or other.suffix.lower() not in EXTENSIONS | {".ape", ".wma"}:
+        if other == audio or other.suffix.lower() not in EXTENSIONS:
             continue
         if lyric.name.casefold().startswith(other.stem.casefold() + "."):
             raise ValueError("歌词可能由多首歌曲共用，需先核对文件名")
@@ -77,6 +79,9 @@ def read_metadata(path: Path):
     audio = mutagen.File(path)
     if audio is None or audio.info is None:
         raise ValueError("无法识别音频格式")
+    check_format(path, audio)
+    if isinstance(audio, ASF):
+        return Metadata(**asf_metadata(audio)).model_dump(), round(audio.info.length, 3)
     tags = audio.tags or {}
     id3 = isinstance(tags, ID3)
     mp4 = isinstance(audio, MP4)
@@ -112,6 +117,8 @@ def read_metadata(path: Path):
 
 
 def write_metadata(path: Path, values: dict):
+    if path.suffix.lower() in READ_ONLY:
+        raise ValueError("此格式仅供查看")
     values = dict(values)
     if "artists" in values and "artist_credit" not in values:
         values["artist_credit"] = " / ".join(values["artists"])
@@ -235,6 +242,8 @@ def audio_hash(path: Path):
 
 def write_artwork(path: Path, raw: bytes):
     """Replace only front artwork, preserving other embedded pictures and tags."""
+    if path.suffix.lower() in READ_ONLY:
+        raise ValueError("此格式仅供查看")
     import base64
     from mutagen.flac import FLAC, Picture
     from mutagen.id3 import APIC
@@ -306,7 +315,8 @@ def embedded_lyrics(path: Path):
                 lines.append(f"[{int(seconds // 60):02}:{seconds % 60:05.2f}]{value}")
             tracks.append({"language": item.lang, "description": item.desc, "text": "\n".join(lines), "synced": True})
     else:
-        for value in tags.get("\xa9lyr" if isinstance(audio, MP4) else "lyrics", []):
+        key = "WM/Lyrics" if isinstance(audio, ASF) else "\xa9lyr" if isinstance(audio, MP4) else "lyrics"
+        for value in tags.get(key, []):
             tracks.append({"language": "", "description": "embedded", "text": str(value), "synced": "[" in str(value)})
     return tracks
 

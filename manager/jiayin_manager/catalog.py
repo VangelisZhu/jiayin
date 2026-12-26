@@ -126,12 +126,15 @@ def inspect_file(path):
     import mutagen
     from io import BytesIO
     from PIL import Image
-    from .files import broken
+    from .files import broken, READ_ONLY
+    from .media_check import ASF, asf_cover
     audio = mutagen.File(path)
     tags = audio.tags or {}
     pictures = getattr(audio, "pictures", []) or (tags.getall("APIC") if hasattr(tags, "getall") else tags.get("covr", []))
     cover = next((p for p in pictures if getattr(p, "type", 3) == 3), None)
-    details = {"cover_missing": cover is None, "read_only": path.suffix.lower() == ".ape"}
+    if isinstance(audio, ASF):
+        cover = asf_cover(tags)
+    details = {"cover_missing": cover is None, "read_only": path.suffix.lower() in READ_ONLY}
     if cover is not None:
         raw = getattr(cover, "data", cover)
         if isinstance(raw, bytes):

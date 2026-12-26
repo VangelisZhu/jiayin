@@ -177,3 +177,21 @@ test('review details are lazy and an empty field selection cannot submit',async(
  const submitted=b.calls.find(x=>x.path==='corrections/sample/review');
  assert.equal(submitted.body.fields.one[0],'title');
 });
+
+test('health report separates videos, checks one file and never requests playback or a server scan',async()=>{
+ const b=await browser();
+ const path='fixtures/demo.mp4';
+ b.routes.set('library-health',{value:{scanned_at:1700000000,local:8,remote:8,matched:8,physical:true,
+  issues:[{kind:'video',path,detail:'保留原文件',retry:true}]}});
+ b.routes.set('library-health/recheck',{value:{status:'video'}});
+ b.h.state.page='health';await b.h.render();
+ assert.match(b.app.textContent,/保留原文件/);
+ function find(n){if(n?.tag==='button'&&n.textContent==='复查此文件')return n;
+  for(const child of n?.children||[]){const v=find(child);if(v)return v;}}
+ const action=find(b.app);
+ assert.ok(action);
+ await action.click();
+ const writes=b.calls.filter(x=>x.method==='POST');
+ assert.deepEqual(writes.map(x=>x.path),['library-health/recheck']);
+ assert.equal(writes[0].body.path,path);
+});
