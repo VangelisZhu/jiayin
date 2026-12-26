@@ -271,11 +271,13 @@ def test_restart_recovers_persisted_stage_without_reapplying(env, monkeypatch):
     assert app.state.store.get("job", job["id"])["status"] == "awaiting_scan"
 
 
-def test_pause_after_current_item_and_resume(env, monkeypatch):
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_pause_after_current_item_and_resume(env, monkeypatch, batch_size):
     app, _, root = env
     lib, store = app.state.library, app.state.store
-    ids = [r["id"] for r in store.all("track")[:2]]
+    ids = [r["id"] for r in store.all("track") if r["metadata"]["language"] != "eng"][:batch_size]
     changes = lib.draft(ids, {"language": "eng"})
+    assert len(changes) == batch_size
     job = lib.job([c["id"] for c in changes])
     original = lib._apply
     count = 0
@@ -290,6 +292,7 @@ def test_pause_after_current_item_and_resume(env, monkeypatch):
     assert store.get("job", job["id"])["status"] == "paused"
     assert len(store.get("job", job["id"])["results"]) == 1
     lib.run(job["id"])
+    assert count == batch_size  # Resume never reapplies a completed file.
     assert store.get("job", job["id"])["status"] == "awaiting_scan"
 
 

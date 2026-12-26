@@ -366,18 +366,27 @@ class LibraryManager:
                     job["results"][change_id] = {"ok": True}
                 except PlaybackWait:
                     job["results"].pop(change_id, None)
-                    job.update(status="waiting_playback", stage="等待播放结束，设备释放后继续", updated=stamp())
-                    self.store.put("job", job_id, job)
+                    with self.store.transaction():
+                        if self.store.get("job", job_id)["status"] == "paused":
+                            return
+                        job.update(status="waiting_playback", stage="等待播放结束，设备释放后继续", updated=stamp())
+                        self.store.put("job", job_id, job)
                     return
                 except Exception as exc:
                     # Never include network URLs, credentials, absolute paths or arbitrary provider bodies.
                     job["results"][change_id] = {"ok": False, "error": str(exc) if isinstance(exc, ValueError) else type(exc).__name__}
                 with self.store.transaction():
-                    job.update(status=self.store.get("job", job_id)["status"], updated=stamp())
+                    live = self.store.get("job", job_id)
+                    job.update(status=live["status"], stage=live.get("stage", ""), updated=stamp())
                     self.store.put("job", job_id, job)
-            job["status"] = "awaiting_scan" if all(r["ok"] for r in job["results"].values()) else "failed"
-            job["stage"] = "等待服务器扫描与核对" if job["status"] == "awaiting_scan" else "执行失败，请检查失败项"
-            self.store.put("job", job_id, job)
+                    if job["status"] == "paused":
+                        return
+            with self.store.transaction():
+                if self.store.get("job",job_id)["status"] == "paused":
+                    return
+                job["status"] = "awaiting_scan" if all(r["ok"] for r in job["results"].values()) else "failed"
+                job["stage"] = "等待服务器扫描与核对" if job["status"] == "awaiting_scan" else "执行失败，请检查失败项"
+                self.store.put("job", job_id, job)
         finally:
             self.worker.release()
 
@@ -386,9 +395,10 @@ class LibraryManager:
             job = self.store.get("job", job_id)
             if not job or job["status"] not in {"running","waiting_playback","queued"}:
                 raise ValueError("任务当前未运行")
+            was_running = job["status"] == "running"
             job.update(status="paused", stage="管理员已暂停")
             self.store.put("job", job_id, job)
-            if job.get("correction_id"):
+            if job.get("correction_id") and not was_running:
                 parent = self.store.get("correction", job["correction_id"])
                 parent.update(status="paused", stage=job["stage"])
                 self.store.put("correction", parent["id"], parent)

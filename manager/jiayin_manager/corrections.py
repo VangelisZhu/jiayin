@@ -393,6 +393,10 @@ class CorrectionService:
         with self.store.transaction():
             current = self.store.get("correction", item_id)
             if current["status"] == "executing":
+                if item.get("job_id"):
+                    latest = self.store.get("job", item["job_id"])
+                    if latest["status"] == "verified":
+                        item.update(status="verified", stage="核对完成")
                 self.store.put("correction", item_id, item)
 
     def scheduler(self):
