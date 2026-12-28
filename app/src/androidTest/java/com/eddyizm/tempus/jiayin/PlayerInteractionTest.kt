@@ -100,7 +100,7 @@ class PlayerInteractionTest {
                 instrumentation.runOnMainSync { vm.download(server.tracks.take(3)); vm.watchDownloads(true) }
                 instrumentation.runOnMainSync { DownloadUtil.getDownloadManager(context).requirements = Requirements(0) }
                 await("three completed downloads", 20000) {
-                    val ids = com.eddyizm.tempus.jiayin.data.AccountDownloads.completedIds(context, repo.account)
+                    val ids = com.eddyizm.tempus.jiayin.data.AccountDownloads.completedIds(context, repo.account, server.tracks)
                     server.tracks.take(3).all { it.id in ids && it.id in vm.state.value.availableIds }
                 }
                 instrumentation.runOnMainSync { vm.pauseAllDownloads(true) }

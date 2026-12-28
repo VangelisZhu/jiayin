@@ -101,6 +101,7 @@ internal fun com.eddyizm.tempus.jiayin.DownloadInfo.interactive() =
         item { ListItem(headlineContent = { Text("音效与耳机") }, supportingContent = { Text("自动音色、固定预设、自然耐听与轻度沉浸") }, modifier = Modifier.clickable { audioEffects = true }) }
         item { SettingToggle("被视频打断后自动恢复", "默认关闭。仅恢复被声音打断的音乐，不覆盖主动暂停或耳机断开。", "auto-resume", false, vm) }
         item { VideoRecoverySettings(p) }
+        item { PlaybackIssues(settingsRepo, ui.library.tracks) }
         item { SettingToggle("队列结束后推荐续播", "从现有曲库继续挑选；与循环播放独立。", "recommend-autoplay", false, vm) }
         item { ListItem(headlineContent = { Text("蓝牙耳机") }, supportingContent = { Text("断开时暂停；重新连接后由你点播放。") }, leadingContent = { AppIcon(R.drawable.ic_play, "蓝牙播放策略") }) }
         item { TextButton({ context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }, Modifier.padding(horizontal = 18.dp)) { Text("打开应用后台与电池设置") } }
@@ -187,7 +188,8 @@ internal fun com.eddyizm.tempus.jiayin.DownloadInfo.interactive() =
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable fun DownloadsPage(ui: HomeState, vm: JiayinViewModel, menu: (Track) -> Unit, back: () -> Unit) {
     val byId = remember(ui.library.tracks) { ui.library.tracks.associateBy { it.id } }
-    val downloaded = ui.downloads.filter { it.state == Download.STATE_COMPLETED }
+    fun legacy(d: DownloadInfo) = !d.compatible && byId[d.trackId]?.let(PlaybackCompatibility::needsMp3) == true
+    val downloaded = ui.downloads.filter { it.state == Download.STATE_COMPLETED && !legacy(it) }
     var remove by remember { mutableStateOf<Set<String>?>(null) }
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(emptySet<String>()) }
@@ -208,7 +210,7 @@ internal fun com.eddyizm.tempus.jiayin.DownloadInfo.interactive() =
         }
     }, content = {
         LazyColumn(Modifier.fillMaxSize()) {
-        item { Text("已下载音乐和缓存歌词可离线使用。下载网络条件可在设置中修改。", Modifier.padding(24.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        item { Text("已下载音乐和缓存歌词可离线使用。WMA、APE 新下载使用 MP3 转码，旧原件请先移除本机下载再下载。", Modifier.padding(24.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (ui.downloads.isEmpty()) item { EmptyState("让音乐陪你离线", "在歌曲菜单或歌单页面点下载。") }
         items(ui.downloads, key = { it.id }) { d ->
             val t = byId[d.trackId]
@@ -217,9 +219,13 @@ internal fun com.eddyizm.tempus.jiayin.DownloadInfo.interactive() =
                     if (selecting) Checkbox(d.id in selected, { selected = if (d.id in selected) selected - d.id else selected + d.id })
                     Cover(t?.cover.orEmpty(), Modifier.size(48.dp), 10)
                     Column(Modifier.weight(1f).clickable { if (selecting) selected = if (d.id in selected) selected - d.id else selected + d.id
-                        else if (d.state == Download.STATE_COMPLETED && t != null) { val playable = downloaded.mapNotNull { byId[it.trackId] }; vm.start(playable, source = "已下载", index = playable.indexOfFirst { it.id == t.id }) } }.padding(horizontal = 12.dp, vertical = 16.dp)) {
+                        else if (d.state == Download.STATE_COMPLETED && t != null && !legacy(d)) { val playable = downloaded.mapNotNull { byId[it.trackId] }; vm.start(playable, source = "已下载", index = playable.indexOfFirst { it.id == t.id }) } }.padding(horizontal = 12.dp, vertical = 16.dp)) {
                         Text(t?.title ?: d.id, maxLines = 1, fontSize = 14.sp)
-                        Text(when (d.state) { Download.STATE_COMPLETED -> "已下载 · ${d.bytes / 1024 / 1024} MB"; Download.STATE_DOWNLOADING -> "下载中 ${d.progress.toInt()}%"; Download.STATE_FAILED -> "下载失败，点重试"; Download.STATE_STOPPED -> "已暂停"; Download.STATE_REMOVING -> "正在移除"; else -> if (ui.waitingNetwork) "等待符合条件的网络" else "排队中" }, Modifier.padding(top = 5.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(when (d.state) { Download.STATE_COMPLETED -> when {
+                            legacy(d) -> "旧格式 · 移除此下载后重新下载兼容版"
+                            d.compatible -> "兼容版 MP3 · ${d.bytes / 1024 / 1024} MB"
+                            else -> "已下载 · ${d.bytes / 1024 / 1024} MB"
+                        }; Download.STATE_DOWNLOADING -> "下载中 ${d.progress.toInt()}%"; Download.STATE_FAILED -> "下载失败，点重试"; Download.STATE_STOPPED -> "已暂停"; Download.STATE_REMOVING -> "正在移除"; else -> if (ui.waitingNetwork) "等待符合条件的网络" else "排队中" }, Modifier.padding(top = 5.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (d.state == Download.STATE_FAILED) TextButton({ if (t != null) vm.download(listOf(t)) }) { Text("重试") }
                     else if (d.interactive()) IconAction(if (d.state == Download.STATE_STOPPED) R.drawable.ic_play else R.drawable.ic_pause, "暂停或继续下载") { vm.pauseDownload(d.id, d.state != Download.STATE_STOPPED) }

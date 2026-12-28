@@ -81,7 +81,7 @@ def main():
             raise ValueError("恢复目标必须为空目录；先停止服务并保留原数据目录")
         kinds = {"track", "change", "job", "identity", "server-before", "verification", "ignored", "relation-event"}
         with zipfile.ZipFile(args.backup) as archive:
-            maps = ("server-before", "ownership", "ownership-meta", "revision", "server-before-job", "server-state-job")
+            maps = ("server-before", "ownership", "ownership-meta", "revision", "server-before-job", "server-state-job", "audio-incident", "audio-result")
             extra = {k + ".map.json" for k in maps} | {"ownership-request.json"}
             for info in archive.infolist():
                 if info.filename not in extra and info.filename not in {k + ".json" for k in kinds} | {"correction.json"} and not re.fullmatch(r"backups/[0-9a-f]{32}/[0-9]+|artwork/[0-9a-f]{64}\.jpg", info.filename):

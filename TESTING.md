@@ -1,5 +1,11 @@
 # 验证范围
 
+## preview.22 播放和音频检查
+
+- 两种变体运行单元测试、Release Lint 与签名构建。使用 MediaPipelineTest 的合成损坏原始流检查兼容请求、恢复后的播放、兼容下载、断网播放和记录清空。DownloadMigrationTest、MediaSurfaceRecoveryTest 和 ContinuousPlaybackTest 覆盖缓存迁移、系统进度条、转码偏移、单曲循环、音频焦点、离线切换及连续续播。
+- 后台通过生成的 WAV、WMA、带非音频尾部数据及截断的 FLAC 验证只读检查、暂停与复用、任务重启、权限限制和处理过期记录。在 manager 目录运行 python -m pytest tests -q。网页测试命令为 node --experimental-vm-modules --test tests/test_navigation.mjs。
+- 上线后建议按真实输出设备补测弱网、实际转码器及锁屏切换。检查结果与手机现场听感分开记录。
+
 ## preview.17-rc.1：服务器编辑、表单反馈与歌曲信息（2026-10-31）
 
 - 两种变体 **662 项 JVM 测试**通过：degoogled 328、tempus 334。覆盖地址规范化、安全错误信息、同名专辑及缺失资料、多歌手 ID、原始演唱者和整理后归属的搜索区别。

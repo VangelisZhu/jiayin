@@ -118,7 +118,7 @@ function preview(){
  },220);
 }
 editor.addEventListener('input',preview);preview();const candidates=el('div',{});const body=el('div',{},text('原文件在应用前不会改变。点击时间轴预览行可以试听对应位置；非中文原文和已有翻译文件会分别保留。'),audio,lines,field('原文歌词',editor),button('AI 比较原词与候选（会发送歌词）',async()=>{const result=await api('lyrics/'+track.id+'/analyze','POST',{});notice('已生成 '+result.drafts.length+' 项歌词建议');$('#drawer').close();await go('advice');}),actions(value.candidates.map(c=>button('预览 '+c.encoding,()=>{editor.value=c.text;preview();})),button('联网匹配歌词',async()=>{const result=await api('lyrics/'+track.id+'/search','POST',{});candidates.replaceChildren(...result.map(c=>el('section',{class:'panel'},el('h3',{},c.title+' · '+c.artist),text(c.album+' · '+c.duration+' 秒'),badge(c.duration_match?'时长相符':'时长不符',!c.duration_match),el('pre',{},c.text.slice(0,800)),button('使用此候选预览',()=>{editor.value=c.text;editor.dataset.source='LRCLIB:'+c.id;preview();}))));})),candidates,(value.variants||[]).map(x=>text(x.role+' · '+x.name)));dialog('歌词 · '+track.metadata.title,body,[button('生成歌词修复草稿',async()=>{await api('lyrics/'+track.id,'POST',{text:editor.value,source:editor.dataset.source||'人工修正'});$('#drawer').close();await go('advice');},true)]);}
-async function settings(){const current=navigationGuard();const [config,remote]=await Promise.all([api('ai/config'),api('navidrome')]);if(!current())return;const inputs={};const add=(key,type='text')=>inputs[key]=el('input',{type,value:config[key]??'',...(type==='number'?{min:0}:{}),'aria-label':key});const clientServer=el('input',{value:remote.config.client_server||'',placeholder:'与手机配置一致的音乐服务器地址'});const serverUrl=el('input',{value:remote.config.url||'',placeholder:'http://navidrome:4533'}),user=el('input',{value:remote.config.username||''}),password=el('input',{type:'password',autocomplete:'off'});const aiKey=el('input',{type:'password',autocomplete:'off',placeholder:config.key_saved?'已加密保存，留空保持':'填写你自己的 API 密钥'});const outputFormat=el('select',{'aria-label':'结构化输出模式'},el('option',{value:'json_schema'},'JSON Schema'),el('option',{value:'json_object'},'JSON 对象'));outputFormat.value=config.output_format;const allowLyrics=el('input',{type:'checkbox',checked:config.allow_lyrics});const fullLibrary=el('input',{type:'checkbox',checked:config.full_library_enabled});const usage=config.usage;const content=el('div',{},el('section',{class:'panel'},el('h2',{},'音乐服务器'),text('此实例管理一个 Navidrome 音乐服务器；家庭成员在“成员与权限”中独立授权。此处是后台扫描与核对的服务账户。'),el('div',{class:'fields'},field('Navidrome 连接地址',serverUrl),field('手机使用的音乐服务器地址',clientServer,'留空使用连接地址；内外网地址不同可在这里显式绑定。'),field('用户名',user),field('密码',password)),actions(button('测试并保存连接',async()=>{const result=await api('navidrome/connect','POST',{url:serverUrl.value,client_server:clientServer.value,username:user.value,password:password.value});password.value='';notice(`服务器已连接，关联 ${result.mapped} 首；待核对 ${result.unmapped} 首`);await render();},true),button('重新记录服务器基线',async()=>{const r=await api('navidrome/capture','POST',{});notice('已关联 '+r.mapped+' 首');}),button('生成家音只读连接码',async()=>{const v=await api('client/token','POST',{});dialog('家音只读连接码',el('div',{},text('在家音设置中填写此后台地址与连接码。仅此次显示，重新生成后旧码失效。'),el('textarea',{rows:3,readonly:true,'aria-label':'只读连接码'},v.token)),[button('关闭',()=>$('#drawer').close())]);}))),el('section',{class:'panel'},el('h2',{},'云端 AI'),text('使用支持 chat/completions 与结构化 JSON 输出的服务。可选择 JSON Schema 或 JSON 对象模式；不支持的配置会明确报错。'),el('div',{class:'fields'},field('API 基础地址',add('endpoint'),'例如 https://api.example.com/v1；请求到该地址的 /chat/completions。'),field('模型名称',add('model')),field('结构化输出模式',outputFormat,'按服务文档选择。两种模式都经过相同证据检查，不会直接执行模型返回内容。'),field('API 密钥',aiKey),field('累计调用上限',add('call_limit','number')),field('累计 token 预算',add('token_limit','number'),'请求前保守预留；超时也保留预算，避免重复请求超支。'),field('单次输出 token 上限',add('max_output_tokens','number')),field('输入单价 / 百万 token（可选）',add('input_price','number')),field('输出单价 / 百万 token（可选）',add('output_price','number'))),el('label',{class:'checkfield'},allowLyrics,'允许在歌词页主动分析时发送原词与候选歌词'),el('label',{class:'checkfield'},fullLibrary,'已核对样本，开启全库分批分析'),el('div',{class:'warning'},'默认只发送元数据和候选资料。歌词分析需单独开启并在歌词页主动操作；音乐文件、NAS 地址、真实路径和登录信息不发送。修改仍需在预览页确认。'),text(`累计调用 ${usage.calls} 次 · 已预留 ${usage.reserved_tokens} token · 服务报告输入 ${usage.input_tokens} / 输出 ${usage.output_tokens}${config.estimated_cost===null?' · 未配置价格，不估算金额':' · 估算金额 '+config.estimated_cost.toFixed(4)+'（与填写单价同币种）'}`),config.sample?text(`最近样本：${config.sample.count} 首，${config.sample.seconds} 秒，${config.sample.drafts} 项草稿。请检查正确率后再扩大范围。`):text('先选取 50–100 首覆盖典型问题的歌曲进行样本分析。'),actions(button('保存 AI 设置',async()=>{const body={};for(const[k,input]of Object.entries(inputs))body[k]=input.type==='number'?(input.value===''?null:Number(input.value)):input.value.trim();body.output_format=outputFormat.value;body.allow_lyrics=allowLyrics.checked;body.full_library_enabled=fullLibrary.checked;if(aiKey.value)body.key=aiKey.value;await api('ai/config','PUT',body);aiKey.value='';notice('AI 设置已保存');await render();},true),button('测试 AI 连接',async()=>{await api('ai/test','POST',{});notice('结构化响应与连接测试通过；本次计入预算');}))),el('section',{class:'panel'},el('h2',{},'运行环境与备份'),remote.version?text([remote.version,remote.architecture,'兼容家音 preview.19','数据盘可用 '+remote.free_gib+' GiB',remote.db_ready?'数据库备份挂载可用':'未检测到数据库备份挂载',remote.music_writable?'音乐目录可写':'音乐目录只读',remote.fingerprint?'支持音频指纹':'缺少 Chromaprint，音频指纹已停用'].join(' · ')):null,text('恢复备份包含修改记录及原文件副本，不包含 API 密钥和登录凭据。管理员密码在首次部署时设置；更换密码使用命令行工具。建议仅在家庭局域网访问。'),el('a',{href:'/api/backup'},'下载恢复备份')));shell('连接与你的整理偏好','密钥由后台加密保存，浏览器只显示保存状态。',content);}
+async function settings(){const current=navigationGuard();const [config,remote]=await Promise.all([api('ai/config'),api('navidrome')]);if(!current())return;const inputs={};const add=(key,type='text')=>inputs[key]=el('input',{type,value:config[key]??'',...(type==='number'?{min:0}:{}),'aria-label':key});const clientServer=el('input',{value:remote.config.client_server||'',placeholder:'与手机配置一致的音乐服务器地址'});const serverUrl=el('input',{value:remote.config.url||'',placeholder:'http://navidrome:4533'}),user=el('input',{value:remote.config.username||''}),password=el('input',{type:'password',autocomplete:'off'});const aiKey=el('input',{type:'password',autocomplete:'off',placeholder:config.key_saved?'已加密保存，留空保持':'填写你自己的 API 密钥'});const outputFormat=el('select',{'aria-label':'结构化输出模式'},el('option',{value:'json_schema'},'JSON Schema'),el('option',{value:'json_object'},'JSON 对象'));outputFormat.value=config.output_format;const allowLyrics=el('input',{type:'checkbox',checked:config.allow_lyrics});const fullLibrary=el('input',{type:'checkbox',checked:config.full_library_enabled});const usage=config.usage;const content=el('div',{},el('section',{class:'panel'},el('h2',{},'音乐服务器'),text('此实例管理一个 Navidrome 音乐服务器；家庭成员在“成员与权限”中独立授权。此处是后台扫描与核对的服务账户。'),el('div',{class:'fields'},field('Navidrome 连接地址',serverUrl),field('手机使用的音乐服务器地址',clientServer,'留空使用连接地址；内外网地址不同可在这里显式绑定。'),field('用户名',user),field('密码',password)),actions(button('测试并保存连接',async()=>{const result=await api('navidrome/connect','POST',{url:serverUrl.value,client_server:clientServer.value,username:user.value,password:password.value});password.value='';notice(`服务器已连接，关联 ${result.mapped} 首；待核对 ${result.unmapped} 首`);await render();},true),button('重新记录服务器基线',async()=>{const r=await api('navidrome/capture','POST',{});notice('已关联 '+r.mapped+' 首');}),button('生成家音只读连接码',async()=>{const v=await api('client/token','POST',{});dialog('家音只读连接码',el('div',{},text('在家音设置中填写此后台地址与连接码。仅此次显示，重新生成后旧码失效。'),el('textarea',{rows:3,readonly:true,'aria-label':'只读连接码'},v.token)),[button('关闭',()=>$('#drawer').close())]);}))),el('section',{class:'panel'},el('h2',{},'云端 AI'),text('使用支持 chat/completions 与结构化 JSON 输出的服务。可选择 JSON Schema 或 JSON 对象模式；不支持的配置会明确报错。'),el('div',{class:'fields'},field('API 基础地址',add('endpoint'),'例如 https://api.example.com/v1；请求到该地址的 /chat/completions。'),field('模型名称',add('model')),field('结构化输出模式',outputFormat,'按服务文档选择。两种模式都经过相同证据检查，不会直接执行模型返回内容。'),field('API 密钥',aiKey),field('累计调用上限',add('call_limit','number')),field('累计 token 预算',add('token_limit','number'),'请求前保守预留；超时也保留预算，避免重复请求超支。'),field('单次输出 token 上限',add('max_output_tokens','number')),field('输入单价 / 百万 token（可选）',add('input_price','number')),field('输出单价 / 百万 token（可选）',add('output_price','number'))),el('label',{class:'checkfield'},allowLyrics,'允许在歌词页主动分析时发送原词与候选歌词'),el('label',{class:'checkfield'},fullLibrary,'已核对样本，开启全库分批分析'),el('div',{class:'warning'},'默认只发送元数据和候选资料。歌词分析需单独开启并在歌词页主动操作；音乐文件、NAS 地址、真实路径和登录信息不发送。修改仍需在预览页确认。'),text(`累计调用 ${usage.calls} 次 · 已预留 ${usage.reserved_tokens} token · 服务报告输入 ${usage.input_tokens} / 输出 ${usage.output_tokens}${config.estimated_cost===null?' · 未配置价格，不估算金额':' · 估算金额 '+config.estimated_cost.toFixed(4)+'（与填写单价同币种）'}`),config.sample?text(`最近样本：${config.sample.count} 首，${config.sample.seconds} 秒，${config.sample.drafts} 项草稿。请检查正确率后再扩大范围。`):text('先选取 50–100 首覆盖典型问题的歌曲进行样本分析。'),actions(button('保存 AI 设置',async()=>{const body={};for(const[k,input]of Object.entries(inputs))body[k]=input.type==='number'?(input.value===''?null:Number(input.value)):input.value.trim();body.output_format=outputFormat.value;body.allow_lyrics=allowLyrics.checked;body.full_library_enabled=fullLibrary.checked;if(aiKey.value)body.key=aiKey.value;await api('ai/config','PUT',body);aiKey.value='';notice('AI 设置已保存');await render();},true),button('测试 AI 连接',async()=>{await api('ai/test','POST',{});notice('结构化响应与连接测试通过；本次计入预算');}))),el('section',{class:'panel'},el('h2',{},'运行环境与备份'),remote.version?text([remote.version,remote.architecture,'兼容家音 preview.22','数据盘可用 '+remote.free_gib+' GiB',remote.db_ready?'数据库备份挂载可用':'未检测到数据库备份挂载',remote.music_writable?'音乐目录可写':'音乐目录只读',remote.fingerprint?'支持音频指纹':'缺少 Chromaprint，音频指纹已停用'].join(' · ')):null,text('恢复备份包含修改记录及原文件副本，不包含 API 密钥和登录凭据。管理员密码在首次部署时设置；更换密码使用命令行工具。建议仅在家庭局域网访问。'),el('a',{href:'/api/backup'},'下载恢复备份')));shell('连接与你的整理偏好','密钥由后台加密保存，浏览器只显示保存状态。',content);}
 setInterval(()=>{if(['jobs','corrections'].includes(state.page)&&state.renderPending==null&&!state.actionPending&&document.activeElement?.tagName!=='INPUT'&&!document.hidden&&!$('#drawer').open)act(()=>render({background:true}));},5000);
 initCorrections({api,el,text,field,actions,button,shell,badge,dialog,notice,diff,names,go,navigationGuard});
 act(async()=>{try{await render();}catch{login();}});
@@ -141,14 +141,90 @@ async function recheckFile(path, current) {
  await render();
 }
 
+function exportHealthRows(rows, filename) {
+ const cell=v=>{let s=String(v??'');if(/^[\s]*[=+@-]|^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};
+ const link=el('a',{download:filename});
+ link.href=URL.createObjectURL(new Blob(['\ufeff',rows.map(row=>row.map(cell).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+ link.click();setTimeout(()=>URL.revokeObjectURL(link.href),10000);
+}
+
+async function audioHealth(current) {
+ const view=el('section',{class:'panel','aria-live':'polite'},text('正在读取播放检查…'));
+ let revision=0;
+ const refresh=async()=>{
+  const request=++revision;
+  const data=await api('audio-health');
+  if(!current()||request!==revision)return;
+  const labels={compat:'需要转码',integrity:'校验异常',unknown:'未能核实',incident:'手机上报'};
+  const states={idle:'尚未运行',running:'正在检查',paused:'已暂停',interrupted:'上次检查中断',completed:'检查完成',failed:'检查未完成'};
+  const drawStatus=t=>[states[t.state],t.total?String(t.done)+' / '+t.total:'',t.at?new Date(t.at*1000).toLocaleString():''].filter(Boolean).join(' · ');
+  const status=text(drawStatus(data.task));
+  const running=data.task.state==='running';
+  const launch=async(path)=>{await api(path,'POST',{});if(current())await refresh();};
+  const filters=actions(),list=el('div',{}),tabs=[];
+  let selected='all',limit=50;
+  function draw(){
+   const items=data.issues.filter(i=>selected==='all'||i.kind===selected);
+   for(const [k,b] of tabs)b.setAttribute('aria-pressed',String(selected===k));
+   list.replaceChildren();
+   if(!items.length)list.append(text('此分类暂无记录。未校验的歌曲仍需检查。'));
+   for(const item of items.slice(0,limit)){
+    const when=item.at?' · '+new Date(item.at*1000).toLocaleString():'';
+    const detail=el('div',{},badge(labels[item.kind],item.kind!=='compat'),
+      el('strong',{class:'health-path'},item.path),text(item.detail+when));
+    const id=encodeURIComponent(item.id);
+    list.append(el('div',{class:'health-row'},detail,actions(
+      running?null:button('校验音频',()=>launch('audio-health?file_id='+id)),
+      item.kind==='incident'?button('标为已处理',()=>launch('audio-health/resolve?file_id='+id+'&revision='+item.revision)):null)));
+   }
+   if(items.length>limit)list.append(button('再显示 50 条',()=>{limit+=50;draw();}));
+  }
+  for(const [key,label] of Object.entries({all:'全部',...labels})){
+   const b=button(label+' '+data.issues.filter(i=>key==='all'||i.kind===key).length,()=>{selected=key;limit=50;draw();});
+   filters.append(b);tabs.push([key,b]);
+  }
+  draw();
+  view.replaceChildren(el('h2',{},'播放与文件完整性'),status,
+    text('当前索引已校验 '+data.checked+' / '+data.total+' 首。单线程只读解码，首次检查可能耗时较长。继续检查会复用未变化文件的结果。'),
+    actions(running?button('当前文件完成后暂停',()=>launch('audio-health/pause')):
+     button(data.checked?'继续检查':'开始检查',()=>launch('audio-health'),true),
+     !running&&data.checked?button('全部重新校验',()=>launch('audio-health?force=true')):null,
+     button('刷新结果',refresh),
+     button('导出播放检查',()=>exportHealthRows([['类别','文件','说明','上报时间'],
+       ...data.issues.map(i=>[labels[i.kind],i.path,i.detail,i.at?new Date(i.at*1000).toLocaleString():''])],
+       '播放检查.csv'))),filters,list);
+  if(running){
+   const poll=async()=>{
+    if(!current()||view.isConnected===false||!Array.from(view.children).includes(status))return;
+    const task=await api('audio-health/status');
+    if(!current()||!Array.from(view.children).includes(status))return;
+    if(task.state!=='running')return refresh();
+    status.textContent=drawStatus(task);
+    setTimeout(()=>act(poll),3000);
+   };
+   setTimeout(()=>act(poll),3000);
+  }
+ };
+ await refresh();
+ return view;
+}
+
 async function healthPage(current) {
- const data = await api('library-health');
+ let data, warning;
+ try { data=await api('library-health'); }
+ catch(e) {
+  if(!current()||state.authRequired||e.name==='AbortError')return;
+  warning='未能核对服务器索引 · '+e.message;
+  data={issues:[],local:null,remote:null,matched:null};
+ }
+ if(!current())return;
+ const audio=await audioHealth(current);
  if (!current()) return;
  const labels = {file:'读取与格式',index:'索引与绑定',remote:'仅服务器或未核实',video:'视频文件'};
  const issues = data.issues;
  const count = issues.filter(x=>x.kind!=='video').length;
- const summary = data.remote==null ? '尚未连接 Navidrome，仅显示本地检查结果'
-  : data.physical ? '按实际路径、ID、大小和时长核对' : '未挂载数据库，仅按已绑定的 ID、大小和时长核对';
+ const summary = warning || (data.remote==null ? '尚未连接 Navidrome，仅显示本地检查结果'
+  : data.physical ? '按实际路径、ID、大小和时长核对' : '未挂载数据库，仅按已绑定的 ID、大小和时长核对');
  const cards=el('div',{class:'stats'},[['后台歌曲',data.local],['Navidrome',data.remote],['已匹配',data.matched],['待核对',count]]
   .map(([title,n])=>el('div',{class:'stat'},el('span',{class:'muted'},title),el('strong',{},n??'—'))));
  const results=el('section',{class:'panel health-results','aria-live':'polite'});
@@ -174,14 +250,10 @@ async function healthPage(current) {
  }
  show();
  function exportReport(){
-  const cell=v=>{let s=String(v??'');if(/^[\s]*[=+@-]|^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};
-  const rows=[['类别','文件或歌曲','说明'],...issues.map(x=>[labels[x.kind],x.path,x.detail])];
-  const link=el('a',{download:'曲库健康检查.csv'});
-  link.href=URL.createObjectURL(new Blob(['\ufeff',rows.map(row=>row.map(cell).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
-  link.click();setTimeout(()=>URL.revokeObjectURL(link.href),10000);
+  exportHealthRows([['类别','文件或歌曲','说明'],...issues.map(x=>[labels[x.kind],x.path,x.detail])],'曲库健康检查.csv');
  }
  const stamp=data.scanned_at?new Date(data.scanned_at*1000).toLocaleString():'尚未体检';
- shell('曲库健康检查',summary,el('div',{},cards,
+ shell('曲库健康检查',summary,el('div',{},cards,audio,
   el('section',{class:'panel'},text('上次体检　'+stamp+'。复查只更新本地记录，不修改音乐或自动绑定。更换文件名后请重新运行只读体检。'),filters),results),
   [button('导出报告',exportReport),button('重新检查',()=>render(),true)]);
 }

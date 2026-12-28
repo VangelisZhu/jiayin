@@ -84,7 +84,11 @@ class JiayinMediaService : MediaLibraryService() {
     private lateinit var session: MediaLibrarySession
     private var sessionReleased = false
     private fun releaseSession() {
-        if (!sessionReleased && ::session.isInitialized) { sessionReleased = true; removeSession(session); session.release() }
+        if (sessionReleased || !::session.isInitialized) return
+        sessionReleased = true
+        // A connection can be cancelled before Media3 registers the session.
+        if (sessions.any { it === session }) removeSession(session)
+        session.release()
     }
     private lateinit var focus: AudioFocusCoordinator
     private val resumeGate = ResumeGate()
@@ -133,6 +137,8 @@ class JiayinMediaService : MediaLibraryService() {
     private var error: String? = null
     private var installing = false
     private var generation = 0L
+    private var rescueKey: String? = null
+    private var bufferingSince = 0L
     private var retryCount = 0
     private var retryJob: Job? = null
     private var lastKey: String? = null
@@ -160,7 +166,7 @@ class JiayinMediaService : MediaLibraryService() {
     private fun control(epoch: Long, block: () -> Unit) { scope.launch { commands.withLock { if (epoch == lifecycleEpoch && !quiescing && repo.currentSession()) block() } } }
     private val noisy = object : BroadcastReceiver() { override fun onReceive(c: Context?, i: Intent?) { pause(PauseCause.HEADSET) } }
     private val network = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { scope.launch { refreshUpcoming(); if (cause == PauseCause.NETWORK && retryCount < 3) recover(generation) } }
+        override fun onAvailable(network: Network) { scope.launch { refreshUpcoming(); if (cause == PauseCause.NETWORK && retryCount < 3 && retryJob?.isActive != true && !quiescing && repo.currentSession()) recover(generation) } }
     }
     override fun onCreate() {
         super.onCreate()
@@ -175,6 +181,7 @@ class JiayinMediaService : MediaLibraryService() {
         pendingSeek = null; seekTask = null
         state = QueueState(); queueLoaded = false; tracks = emptyMap(); cause = PauseCause.RESTORED; error = null; installing = false
         generation++; lastKey = null; offsetKey = null; offsetMs = 0; heardMs = 0; heardThisPlay = 0; lastTick = 0
+        rescueKey = null; bufferingSince = 0
         sleepUntil = 0; sleepJob = null; retryJob = null; retryCount = 0; goingBack = false; completionKey = null
         favoriteButtonState = null; discoveryJob = null; discoveryAttempt = null; discoveryNotice = null; pendingDiscoveryNext = null
         repo = JiayinRepository.get(this).scoped(); repo.bindUpstream(); active = this
@@ -260,6 +267,7 @@ class JiayinMediaService : MediaLibraryService() {
                         flushListening(completed = transitionReason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
                         val history = if (!goingBack && lastKey != null) (state.history + lastKey!!).takeLast(2000) else state.history
                         state = state.copy(index = index, positionMs = 0, history = history)
+                        rescueKey = null; bufferingSince = 0; error = null
                         lastKey = key; completionKey = null; heardMs = 0; heardThisPlay = 0; retryCount = 0; retryJob?.cancel()
                         if (key != offsetKey) clearSegment(false)
                         generation++
@@ -304,14 +312,7 @@ class JiayinMediaService : MediaLibraryService() {
             }
             override fun onPlayerError(exception: PlaybackException) {
                 if (quiescing || epoch != lifecycleEpoch) return
-                flushListening(); cause = PauseCause.NETWORK
-                val transient = exception.errorCode in setOf(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT, PlaybackException.ERROR_CODE_IO_UNSPECIFIED, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
-                error = if (transient && retryCount < 3) "连接中断，正在恢复 ${retryCount + 1}/3" else "播放失败，点播放重试（${exception.errorCodeName}）"
-                if (transient && retryCount < 3) {
-                    val expected = generation
-                    retryJob?.cancel(); retryJob = scope.launch { delay((retryCount + 1) * 1000L); recover(expected) }
-                } else player.playWhenReady = false
-                persist(); publish()
+                handleFailure(exception.errorCode)
             }
         })
         ContextCompat.registerReceiver(this, noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -354,6 +355,13 @@ class JiayinMediaService : MediaLibraryService() {
             while (isActive) {
                 delay(500)
                 val now = SystemClock.elapsedRealtime()
+                if (player.playbackState != Player.STATE_BUFFERING || !player.playWhenReady ||
+                    pendingSeek != null || cause != PauseCause.NONE || quiescing) bufferingSince = 0
+                else if (bufferingSince == 0L) bufferingSince = now
+                else if (now - bufferingSince >= 15_000 && (canRescue() || atTail(absolutePosition()))) {
+                    bufferingSince = 0
+                    handleFailure(PlaybackException.ERROR_CODE_TIMEOUT)
+                }
                 if (player.isPlaying && lastTick > 0) { val elapsed = (now - lastTick).coerceIn(0, 1500); heardMs += elapsed; heardThisPlay += elapsed }
                 lastTick = now
                 if (player.isPlaying || sleepUntil > 0) {
@@ -576,7 +584,7 @@ class JiayinMediaService : MediaLibraryService() {
         if (request != commandNumber.get() || (ticket != null && PlaybackHub.requested != ticket) || !scoped.currentSession()) return
         flushListening(); installing = true; windowRevision++
         tracks = map; state = filtered; queueLoaded = true; windowStart = window.first
-        generation++; retryCount = 0; retryJob?.cancel(); error = null
+        generation++; rescueKey = null; bufferingSince = 0; retryCount = 0; retryJob?.cancel(); error = null
         if (lastKey != state.current?.key) { heardThisPlay = 0; completionKey = null }
         lastKey = state.current?.key
         offsetMs = if (isServerSeek(items.getOrNull(targetIndex))) offset else 0
@@ -660,6 +668,99 @@ class JiayinMediaService : MediaLibraryService() {
         state = state.copy(positionMs = target); persist(); publish()
         return result
     }
+    private fun canRescue(): Boolean {
+        val uri = player.currentMediaItem?.localConfiguration?.uri ?: return false
+        return !repo.offline && state.current?.key != rescueKey &&
+            (uri.scheme == "jiayin-stream" && uri.getQueryParameter("format") == "raw" ||
+                uri.scheme == "jiayin-download" && uri.getQueryParameter("format") == null)
+    }
+
+    private fun atTail(position: Long) = PlaybackCompatibility.nearEnd(
+        (tracks[state.current?.trackId]?.duration ?: 0) * 1000L, position, heardThisPlay)
+
+    private fun handleFailure(code: Int) {
+        val target = repo
+        val entry = state.current ?: return
+        if (quiescing || !target.currentSession() || player.currentMediaItem?.mediaId != entry.trackId) return
+        val position = absolutePosition()
+        val category = when (code) {
+            in 3000..4999 -> "decode"
+            PlaybackException.ERROR_CODE_TIMEOUT -> "stall"
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "network"
+            else -> "other"
+        }
+        val uri = player.currentMediaItem?.localConfiguration?.uri
+        val source = when {
+            uri?.scheme == "jiayin-download" -> "download"
+            isServerSeek(player.currentMediaItem) -> "transcode"
+            else -> "raw"
+        }
+        val resume = wantsPlayback() && cause == PauseCause.NONE
+        val tail = resume && category in listOf("decode", "stall") && atTail(position)
+        val retry = resume && category == "network" && !target.offline && retryCount < 3
+        val rescue = resume && category in listOf("decode", "stall") && canRescue()
+        val action = when {
+            tail -> "end"
+            rescue -> "fallback"
+            retry -> "retry"
+            else -> "stop"
+        }
+        val event = PlaybackIncident(java.util.UUID.randomUUID().toString(), System.currentTimeMillis(),
+            entry.trackId, position, category, source, action)
+        storage.launch { runCatching { target.recordIncident(event) } }
+        flushListening(completed = tail)
+        val expected = ++generation
+        retryJob?.cancel()
+        bufferingSince = 0
+        val attempts = retryCount
+        if (retry) cause = PauseCause.NETWORK
+        else if (!tail && !rescue && resume) cause = PauseCause.USER
+        error = when (action) {
+            "retry" -> "连接中断，正在恢复 ${attempts + 1}/3"
+            "fallback" -> "正在切换至兼容音质"
+            "end" -> "歌曲末尾异常"
+            else -> when {
+                target.offline -> "离线文件不可用，请联网后重新下载"
+                category == "decode" && source == "transcode" -> "转码无法播放，请检查服务器转码设置"
+                else -> "播放失败，点播放重试（$code）"
+            }
+        }
+        if (action == "stop" || retry) player.pause()
+        persist(); publish()
+        if (action == "stop") return
+        retryJob = scope.launch {
+            // Leave the error callback before editing the player, and let pause/skip invalidate this request.
+            delay(if (retry) (attempts + 1) * 1000L else 1L)
+            if (generation != expected || quiescing || !target.currentSession() || state.current?.key != entry.key) return@launch
+            try {
+                if (tail) {
+                    heardThisPlay = 0; completionKey = null
+                    when {
+                        state.repeat == Player.REPEAT_MODE_ONE ||
+                            (state.repeat == Player.REPEAT_MODE_ALL && state.entries.size == 1) -> restartAt(0, true, expected)
+                        state.index < state.entries.lastIndex -> jumpTo(state.index + 1)
+                        state.repeat == Player.REPEAT_MODE_ALL -> jumpTo(0)
+                        state.discovery?.enabled == true -> extendDiscovery(manualNext = true)
+                        else -> {
+                            state = state.copy(positionMs = 0)
+                            restartAt(0, false, expected)
+                            if (generation == expected) { focus.abandon(); persist() }
+                        }
+                    }
+                } else if (rescue) {
+                    rescueKey = entry.key
+                    restartAt(position, true, expected)
+                } else recover(expected)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (generation == expected && target.currentSession() && !quiescing) {
+                    player.pause(); cause = PauseCause.USER; error = "无法恢复播放，请重试"; publish()
+                }
+            }
+        }
+    }
+
     private suspend fun recover(expected: Long, explicit: Boolean = false) {
         if (generation != expected || (!explicit && cause != PauseCause.NETWORK) || state.current == null) return
         if (!explicit && retryCount >= 3) return
@@ -671,20 +772,29 @@ class JiayinMediaService : MediaLibraryService() {
         val index = player.currentMediaItemIndex
         player.currentMediaItem ?: return
         val track = tracks[state.current?.trackId] ?: return
-        val item = withContext(Dispatchers.IO) { AccountDownloads.mediaItem(this@JiayinMediaService, repo, track) }
+        val scoped = repo
+        val rescue = key == rescueKey
+        val item = withContext(Dispatchers.IO) { AccountDownloads.mediaItem(this@JiayinMediaService, scoped, track, rescue = rescue) }
         if (generation != expected || state.current?.key != key) return
         val transcoded = isServerSeek(item)
         val start = if (transcoded) (position / 1000) * 1000 else 0
-        val adjusted = if (start > 0) withContext(Dispatchers.IO) { AccountDownloads.mediaItem(this@JiayinMediaService, repo, track, (start / 1000).toInt()) } else item
-        if (generation != expected || state.current?.key != key || quiescing) return
+        val adjusted = if (start > 0) withContext(Dispatchers.IO) { AccountDownloads.mediaItem(this@JiayinMediaService, scoped, track, (start / 1000).toInt(), rescue) } else item
+        if (generation != expected || state.current?.key != key || quiescing || !scoped.currentSession()) return
         offsetMs = if (isServerSeek(adjusted)) start else 0L
         offsetKey = key.takeIf { offsetMs > 0 }
         segmentOriginal = item.takeIf { offsetMs > 0 }; segmentIndex = index
         installing = true
-        player.replaceMediaItem(index, adjusted); player.seekTo(index, position - offsetMs); player.prepare()
-        installing = false
-        if (resume && focus.request()) { cause = PauseCause.NONE; player.play() }
-        error = null; publish()
+        try {
+            player.pause()
+            player.replaceMediaItem(index, adjusted); player.seekTo(index, position - offsetMs); player.prepare()
+        } finally { installing = false }
+        error = null
+        if (resume && runCatching { focus.request() }.getOrDefault(false)) {
+            cause = PauseCause.NONE; player.play()
+        } else if (resume) {
+            cause = PauseCause.FOCUS; error = "其他应用正在使用声音，点播放继续"
+        }
+        publish()
     }
     private fun refreshUpcoming() {
         val expected = generation
@@ -728,7 +838,7 @@ class JiayinMediaService : MediaLibraryService() {
                 val snapshot = withContext(Dispatchers.IO) {
                     val lib = repo.library()
                     val available = if (repo.offline) {
-                        val ids = AccountDownloads.completedIds(this@JiayinMediaService, repo.account)
+                        val ids = AccountDownloads.completedIds(this@JiayinMediaService, repo.account, lib.tracks)
                         lib.copy(tracks = lib.tracks.filter { it.id in ids })
                     } else lib
                     Triple(available, repo.listening(), com.eddyizm.tempus.jiayin.data.OwnershipRepository(repo).effective())

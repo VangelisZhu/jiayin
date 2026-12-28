@@ -50,6 +50,12 @@ class JiayinRepository(val context: Context, private val fixedSession: AccountSe
     fun put(kind: String, id: String, value: Any) = storage.put(kind, id, value)
     fun <T> list(kind: String, type: Class<T>): List<T> = storage.list(kind, type)
     fun transaction(block: () -> Unit) = database.runInTransaction(block)
+    fun incidents() = get("diagnostics", "playback", IncidentHistory::class.java) ?: IncidentHistory()
+    fun recordIncident(item: PlaybackIncident) = transaction {
+        if (currentSession()) put("diagnostics", "playback", incidents().add(item))
+    }
+    fun clearIncidents() = transaction { if (currentSession()) dao.delete(account, "diagnostics", "playback") }
+
     fun library(): Library {
         val value = get("library", "snapshot", Library::class.java) ?: return Library()
         if (value.tracks.none { it.releaseDate !in 0..99991231L }) return value

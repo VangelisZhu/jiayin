@@ -620,7 +620,7 @@ def create_app(root=None, data=None, password=None, transport=None):
                         archive.writestr(kind + ".json", json.dumps(store.all(kind), ensure_ascii=False))
                     archive.writestr("correction.json", json.dumps([{k: v for k, v in c.items() if k != "device_digest"} for c in store.all("correction")], ensure_ascii=False))
                     archive.writestr("server-before.map.json", json.dumps(store.keyed("server-before"), ensure_ascii=False))
-                    for kind in ("ownership", "ownership-meta", "revision", "server-before-job", "server-state-job"):
+                    for kind in ("ownership", "ownership-meta", "revision", "server-before-job", "server-state-job", "audio-incident", "audio-result"):
                         archive.writestr(kind + ".map.json", json.dumps(store.keyed(kind), ensure_ascii=False))
                     archive.writestr("ownership-request.json", json.dumps(
                         [{k: v for k, v in c.items() if k != "device_digest"} for c in store.all("ownership-request")],
@@ -636,6 +636,8 @@ def create_app(root=None, data=None, password=None, transport=None):
 
     from .corrections import install_corrections
     install_corrections(app, store, library, navidrome, transport)
+    from .playback_health import install as install_playback_health
+    install_playback_health(app, library, app.state.corrections)
     from .ownership import install_ownership
     install_ownership(app, store, library, app.state.corrections)
     from .catalog import release_key, norm

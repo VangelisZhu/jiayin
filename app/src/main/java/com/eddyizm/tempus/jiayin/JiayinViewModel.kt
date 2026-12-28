@@ -25,7 +25,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.util.UUID
 
-data class DownloadInfo(val id: String, val progress: Float, val state: Int, val bytes: Long, val trackId: String = id)
+data class DownloadInfo(val id: String, val progress: Float, val state: Int, val bytes: Long, val trackId: String = id, val compatible: Boolean = false)
 data class ServerUiState(val profiles: List<ServerProfile> = emptyList(), val busy: Boolean = false, val blocking: Boolean = false, val status: String = "", val error: String? = null, val offlineTarget: ServerProfile? = null, val footprints: Map<String, AccountFootprint> = emptyMap())
 data class SearchUiState(val active: Boolean = false, val focusKeyboard: Boolean = true, val query: String = "", val scope: SearchScope = SearchScope(), val category: SearchKind = SearchKind.ALL, val hits: List<SearchDocument> = emptyList(), val history: List<SearchHistory> = emptyList(), val busy: Boolean = false, val offlineOnly: Boolean = false)
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -40,7 +40,11 @@ data class HomeState(
     val lyricsBusy: Boolean = false, val lyricMatches: List<LyricMatch> = emptyList(),
     val syncing: Boolean = false, val preparing: String? = null, val waitingNetwork: Boolean = false,
 ) {
-    val availableIds by lazy { downloads.filter { it.state == Download.STATE_COMPLETED }.map { it.trackId }.toSet() }
+    val availableIds by lazy {
+        downloads.filter { d -> d.state == Download.STATE_COMPLETED &&
+            (d.compatible || index.tracks[d.trackId]?.let(PlaybackCompatibility::needsMp3) != true)
+        }.map { it.trackId }.toSet()
+    }
 }
 @androidx.annotation.OptIn(UnstableApi::class)
 class JiayinViewModel(app: Application) : AndroidViewModel(app) {
@@ -469,7 +473,7 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
             try {
             val snapshot = withContext(Dispatchers.IO) { Triple(repo.library(), repo.listening(), repo.get("discovery", "recent", Array<String>::class.java)?.toList().orEmpty()) }
             val eligible = if (repo.offline) withContext(Dispatchers.IO) {
-                val ids = AccountDownloads.completedIds(getApplication(), repo.account)
+                val ids = AccountDownloads.completedIds(getApplication(), repo.account, snapshot.first.tracks)
                 snapshot.first.copy(tracks = snapshot.first.tracks.filter { it.id in ids })
             } else snapshot.first
             val result = withContext(Dispatchers.Default) { DiscoveryEngine.extend(eligible, snapshot.second, DiscoveryState(recent = snapshot.third), emptyList(), emptySet(), System.nanoTime(), 30, state.value.index.ownership) }
@@ -619,7 +623,7 @@ class JiayinViewModel(app: Application) : AndroidViewModel(app) {
                             while (cursor.moveToNext()) {
                                 val d = cursor.download
                                 val track = AccountDownloads.trackId(getApplication(), target.account, d.request.id) ?: continue
-                                values.add(DownloadInfo(d.request.id, d.percentDownloaded.coerceAtLeast(0f), d.state, d.bytesDownloaded, track))
+                                values.add(DownloadInfo(d.request.id, d.percentDownloaded.coerceAtLeast(0f), d.state, d.bytesDownloaded, track, AccountDownloads.compatible(d.request.customCacheKey)))
                             }
                         }
                         values

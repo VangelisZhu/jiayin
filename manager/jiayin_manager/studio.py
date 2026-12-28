@@ -93,7 +93,7 @@ def compare_album(rows, candidate):
             [(r["id"], r["hash"], r["locks"]) for r in rows])}
 
 
-VERSION = "preview.21"
+VERSION = "preview.22"
 
 
 @lru_cache(maxsize=1)

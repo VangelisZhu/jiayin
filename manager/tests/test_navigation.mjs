@@ -27,7 +27,7 @@ async function browser(){
  const calls=[],routes=new Map(),timers=new Map(),intervals=[];
  let timer=0;
  const document={hidden:false,createElement:tag=>new Element(tag),createTextNode:text=>String(text),querySelector:s=>({'#app':app,'#drawer':drawer,'#notice':notice})[s]||null};
- const defaults={studio:{counts:{albums:1},total:1,tracks:3,items:[{id:'fixture',name:'Demo album',count:3}]},summary:{tracks:0,albums:0,artists:0,issues:{},drafts:0},members:[],corrections:[],'ownership/requests':[],'sources-config':{enabled:['qq','netease']},tasks:[],jobs:[],changes:[],suggestions:[],tracks:{items:[],ids:[],total:0},groups:{items:[],total:0},'ai/config':{usage:{},estimated_cost:null},navidrome:{config:{}}};
+ const defaults={'audio-health':{task:{state:'idle'},checked:0,total:8,issues:[]},studio:{counts:{albums:1},total:1,tracks:3,items:[{id:'fixture',name:'Demo album',count:3}]},summary:{tracks:0,albums:0,artists:0,issues:{},drafts:0},members:[],corrections:[],'ownership/requests':[],'sources-config':{enabled:['qq','netease']},tasks:[],jobs:[],changes:[],suggestions:[],tracks:{items:[],ids:[],total:0},groups:{items:[],total:0},'ai/config':{usage:{},estimated_cost:null},navidrome:{config:{}}};
  const fetch=async(url,options)=>{
   const path=url.replace('/api/','').split('?')[0];
   const call={path,method:options.method,signal:options.signal,body:options.body?JSON.parse(options.body):null};calls.push(call);
@@ -194,4 +194,19 @@ test('health report separates videos, checks one file and never requests playbac
  const writes=b.calls.filter(x=>x.method==='POST');
  assert.deepEqual(writes.map(x=>x.path),['library-health/recheck']);
  assert.equal(writes[0].body.path,path);
+});
+
+test('playback issues stay separate from repair and are read-only on entry', async()=>{
+ const b=await browser();
+ b.routes.set('library-health',{value:{local:3,remote:3,matched:3,issues:[]}});
+ b.routes.set('audio-health',{value:{task:{state:'idle'},checked:1,total:3,issues:[
+  {kind:'integrity',id:'demo',path:'generated.flac',detail:'未通过解码'},
+  {kind:'compat',id:'compat',path:'generated.ape',detail:'需要兼容播放'},
+  {kind:'incident',id:'issue',path:'generated.wav',detail:'持续缓冲'}]}});
+ b.h.state.page='health';await b.h.render();
+ assert.match(b.app.textContent,/已校验 1 \/ 3/);
+ assert.match(b.app.textContent,/generated\.flac/);
+ assert.match(b.app.textContent,/导出播放检查/);
+ assert.match(b.app.textContent,/手机上报 1/);
+ assert.equal(b.calls.filter(x=>x.method==='POST').length,0);
 });

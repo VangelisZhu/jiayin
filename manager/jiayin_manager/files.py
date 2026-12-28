@@ -204,7 +204,7 @@ def audio_hash(path: Path):
     tolerant = bool(info and info.md5_signature and info.total_samples)
     raw_format, codec = formats[info.bits_per_sample] if info else ("s32le", "pcm_s32le")
     executable = os.getenv("JIAYIN_FFMPEG", "ffmpeg")
-    process = subprocess.Popen([executable, "-v", "error", "-nostdin", *([] if tolerant else ["-xerror"]), "-i", str(path), "-map", "0:a:0", "-vn", "-f", raw_format, "-acodec", codec, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    process = subprocess.Popen([executable, "-v", "error", "-nostdin", *([] if tolerant else ["-xerror"]), "-threads", "1", "-protocol_whitelist", "file", "-i", str(path), "-map", "0:a:0", "-vn", "-f", raw_format, "-acodec", codec, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     timed_out = __import__("threading").Event()
     def stop():
         timed_out.set()

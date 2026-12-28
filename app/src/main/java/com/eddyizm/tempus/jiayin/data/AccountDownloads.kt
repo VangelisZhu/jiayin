@@ -11,6 +11,7 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.offline.*
 import com.eddyizm.tempus.BuildConfig
 import com.eddyizm.tempus.jiayin.core.Track
+import com.eddyizm.tempus.jiayin.core.PlaybackCompatibility
 import com.eddyizm.tempus.service.DownloaderService
 import com.eddyizm.tempus.util.DownloadUtil
 import com.eddyizm.tempus.util.Preferences
@@ -26,6 +27,13 @@ object AccountDownloads {
     @JvmStatic fun enabled() = BuildConfig.APPLICATION_ID.startsWith("org.homemusic.player")
     fun requestId(account: String, song: String) = "jy:$account:$song:original"
     fun logicalUri(account: String, song: String): Uri = Uri.Builder().scheme("jiayin-download").authority(account).appendPath(song).build()
+    private const val MP3 = "mp3-256"
+    fun compatible(key: String?) = key?.endsWith("|$MP3") == true
+    private fun downloadUri(owner: OwnedDownload): Uri {
+        val uri = logicalUri(owner.account, owner.track)
+        return if (compatible(owner.cacheKey)) uri.buildUpon().appendQueryParameter("format", "mp3")
+            .appendQueryParameter("maxBitRate", "256").build() else uri
+    }
     private val ownerJson = com.google.gson.Gson()
     private fun registry(context: Context) = context.getSharedPreferences("jiayin-download-owners", Context.MODE_PRIVATE)
     private fun saveOwner(context: Context, value: OwnedDownload) { check(registry(context).edit().putString(value.requestId, ownerJson.toJson(value)).commit()) }
@@ -35,9 +43,14 @@ object AccountDownloads {
     fun requestFor(context: Context, account: String, song: String): OwnedDownload? =
         owner(context, requestId(account, song))?.takeIf { it.track == song && it.account == account }
             ?: owner(context, song)?.takeIf { it.track == song && it.account == account } // migrated legacy ID
-    fun completedIds(context: Context, account: String): Set<String> = buildSet {
+    fun completedIds(context: Context, account: String, tracks: List<Track>): Set<String> = buildSet {
+        val needsMp3 = tracks.filter(PlaybackCompatibility::needsMp3).mapTo(hashSetOf()) { it.id }
         DownloadUtil.getDownloadManager(context).downloadIndex.getDownloads(Download.STATE_COMPLETED).use { cursor ->
-            while (cursor.moveToNext()) trackId(context, account, cursor.download.request.id)?.let { add(it) }
+            while (cursor.moveToNext()) {
+                val request = cursor.download.request
+                val id = trackId(context, account, request.id) ?: continue
+                if (id !in needsMp3 || compatible(request.customCacheKey)) add(id)
+            }
         }
     }
     fun downloaded(context: Context, account: String, song: String): Boolean = requestFor(context, account, song)?.let { DownloadUtil.getDownloadManager(context).downloadIndex.getDownload(it.requestId)?.state == Download.STATE_COMPLETED } == true
@@ -66,9 +79,9 @@ object AccountDownloads {
                 }
             }
             // Unknown legacy requests are quarantined and cannot reach the network.
-            val safeUri = if (owned != null) logicalUri(owned.account, owned.track) else Uri.parse("jiayin-quarantine://${Uri.encode(d.request.id)}")
+            val safeUri = if (owned != null) downloadUri(owned) else Uri.parse("jiayin-quarantine://${Uri.encode(d.request.id)}")
             val oldKey = owned?.cacheKey ?: d.request.customCacheKey ?: d.request.uri.toString()
-            val key = if (owned != null) "jy-download|${owned.account}|${owned.track}|original" else "jy-quarantine|${com.eddyizm.tempus.jiayin.core.digest(oldKey)}"
+            val key = if (owned != null) "jy-download|${owned.account}|${owned.track}|" + (if (compatible(owned.cacheKey)) MP3 else "original") else "jy-quarantine|${com.eddyizm.tempus.jiayin.core.digest(oldKey)}"
             if (oldKey != key) {
                 // Re-key complete and partial bytes locally; never redownload an existing file.
                 for (span in cache.getCachedSpans(oldKey).toList()) {
@@ -127,7 +140,10 @@ object AccountDownloads {
             val repo = JiayinRepository.get(context).scoped()
             if (spec.uri.scheme != "jiayin-download" || repo.account != profileId || !repo.configured || repo.offline) throw IOException("该账户的下载已暂停")
             val owned = requestFor(context, profileId, spec.uri.lastPathSegment.orEmpty()) ?: throw IOException("下载归属缺失")
-            spec.buildUpon().setUri(repo.authenticatedUrl("download", owned.track)).build()
+            if (spec.uri != downloadUri(owned)) throw IOException("下载格式已变化，请重新下载")
+            val url = if (compatible(owned.cacheKey)) repo.authenticatedUrl("stream", owned.track, mapOf("format" to "mp3", "maxBitRate" to "256"))
+                else repo.authenticatedUrl("download", owned.track)
+            spec.buildUpon().setUri(url).build()
         }
     }
 
@@ -142,14 +158,15 @@ object AccountDownloads {
                 if (d?.state == Download.STATE_COMPLETED) continue
             }
             val id = old?.requestId ?: requestId(repo.account, track.id)
-            val owned = old ?: OwnedDownload(id, repo.account, track.id, "jy-download|${repo.account}|${track.id}|original")
+            val variant = if (PlaybackCompatibility.needsMp3(track)) MP3 else "original"
+            val owned = old?.takeIf { manager.downloadIndex.getDownload(it.requestId) != null } ?: OwnedDownload(id, repo.account, track.id, "jy-download|${repo.account}|${track.id}|$variant")
             saveOwner(context, owned)
-            val request = DownloadRequest.Builder(id, logicalUri(repo.account, track.id)).setCustomCacheKey(owned.cacheKey)
+            val request = DownloadRequest.Builder(id, downloadUri(owned)).setCustomCacheKey(owned.cacheKey)
                 .setMimeType("audio/*").setData(track.title.toByteArray()).build()
             val metadata = com.eddyizm.tempus.model.Download(id).apply {
                 title = track.title; artist = track.artist; album = track.album; coverArtId = track.cover
                 albumId = track.albumId; artistId = track.artistId; duration = track.duration
-                downloadUri = logicalUri(repo.account, track.id).toString(); downloadState = 0
+                downloadUri = downloadUri(owned).toString(); downloadState = 0
             }
             com.eddyizm.tempus.repository.DownloadRepository().insert(metadata)
             DownloadService.sendAddDownload(context, DownloaderService::class.java, request, 0, true)
@@ -197,18 +214,20 @@ object AccountDownloads {
         }
     }
 
-    fun mediaItem(context: Context, repo: JiayinRepository, track: Track, offsetSeconds: Int = 0): MediaItem {
+    fun mediaItem(context: Context, repo: JiayinRepository, track: Track, offsetSeconds: Int = 0, rescue: Boolean = false): MediaItem {
         val owned = requestFor(context, repo.account, track.id)
         val done = owned?.let { DownloadUtil.getDownloadManager(context).downloadIndex.getDownload(it.requestId) }?.takeIf { it.state == Download.STATE_COMPLETED }
         val extras = android.os.Bundle().apply { putString("account", repo.account) }
         val uri: Uri
         val key: String
-        if (done != null) { uri = done.request.uri; key = owned!!.cacheKey }
+        val oldOriginal = done != null && !compatible(owned?.cacheKey) && PlaybackCompatibility.needsMp3(track)
+        if (done != null && (repo.offline || (!rescue && !oldOriginal))) { uri = done.request.uri; key = owned!!.cacheKey }
         else {
             val mobile = (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).isActiveNetworkMetered
             val prefs = com.eddyizm.tempus.App.getInstance().preferences
-            val format = prefs.getString(if (mobile) "audio_transcode_format_mobile" else "audio_transcode_format_wifi", if (mobile) "mp3" else "raw").orEmpty()
-            val rate = prefs.getString(if (mobile) "max_bitrate_mobile" else "max_bitrate_wifi", if (mobile) "256" else "0").orEmpty()
+            val wanted = prefs.getString(if (mobile) "audio_transcode_format_mobile" else "audio_transcode_format_wifi", if (mobile) "mp3" else "raw").orEmpty()
+            val limit = prefs.getString(if (mobile) "max_bitrate_mobile" else "max_bitrate_wifi", if (mobile) "256" else "0").orEmpty()
+            val (format, rate) = PlaybackCompatibility.stream(track, wanted, limit, rescue)
             // Persist no stream credentials in queues or cache metadata.
             uri = Uri.Builder().scheme("jiayin-stream").authority(repo.account).appendPath(track.id)
                 .appendQueryParameter("format", format).appendQueryParameter("maxBitRate", rate).appendQueryParameter("timeOffset", offsetSeconds.toString()).build()
@@ -223,7 +242,7 @@ object AccountDownloads {
     fun playbackNetworkFactory(context: Context, repo: JiayinRepository): DataSource.Factory = ResolvingDataSource.Factory(DownloadUtil.getHttpDataSourceFactory()) { spec ->
             check(repo.currentSession() && !repo.offline) { "当前账户不可联网" }
             if (spec.uri.host != repo.account) throw IOException("账户已切换")
-            val method = if (spec.uri.scheme == "jiayin-download") "download" else "stream"
+            val method = if (spec.uri.scheme == "jiayin-download" && spec.uri.getQueryParameter("format") == null) "download" else "stream"
             spec.buildUpon().setUri(repo.authenticatedUrl(method, spec.uri.lastPathSegment.orEmpty(), spec.uri.queryParameterNames.associateWith { spec.uri.getQueryParameter(it).orEmpty() })).build()
         }
     fun playbackFactory(context: Context, repo: JiayinRepository): DataSource.Factory {

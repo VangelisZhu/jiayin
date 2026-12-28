@@ -52,6 +52,57 @@ class MediaPipelineTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
 
+    @Test(timeout = 90000) fun incompatibleRawRecoversAndCompatibleDownloadIsSeparated() = runBlocking {
+        val base = JiayinRepository.get(context)
+        MediaServer().use { server ->
+            base.login("http://localhost:${server.port}", "fixture", "fixture-password")
+            val repo = base.scoped()
+            val downloads = com.eddyizm.tempus.jiayin.data.AccountDownloads
+            val tracks = listOf(server.tracks.first(), server.tracks.last().copy(format = "ape"))
+            repo.saveLibrary(Library(tracks, syncedAt = System.currentTimeMillis()))
+            repo.clearIncidents()
+            val prefs = com.eddyizm.tempus.App.getInstance().preferences
+            val old = prefs.getString("audio_transcode_format_mobile", "mp3")
+            prefs.edit().putString("audio_transcode_format_mobile", "raw").commit()
+            server.corruptOriginal = true
+            Preferences.setDownloadWifiOnly(false)
+            val scenario = ActivityScenario.launch<JiayinActivity>(Intent(context, JiayinActivity::class.java))
+            try {
+                lateinit var vm: JiayinViewModel
+                scenario.onActivity { vm = ViewModelProvider(it)[JiayinViewModel::class.java]; vm.start(tracks) }
+                await("recovered from malformed original", 25000) {
+                    PlaybackHub.state.value.playing && PlaybackHub.state.value.current?.id == tracks.first().id
+                }
+                assertTrue(server.formats.containsAll(listOf("raw", "mp3")))
+                await("one logged incident") { repo.incidents().items.isNotEmpty() }
+                assertEquals("fallback", repo.incidents().items.single().action)
+                assertEquals(0, server.downloads.get())
+                val song = tracks.last()
+                val item = downloads.mediaItem(context, repo, song, 7)
+                assertEquals("mp3", item.localConfiguration!!.uri.getQueryParameter("format"))
+                assertEquals("7", item.localConfiguration!!.uri.getQueryParameter("timeOffset"))
+                instrumentation.runOnMainSync { vm.command("pause"); vm.download(listOf(song)) }
+                await("compatible download", 25000) { downloads.downloaded(context, repo.account, song.id) }
+                val file = downloads.mediaItem(context, repo, song).localConfiguration!!
+                assertEquals("jiayin-download", file.uri.scheme)
+                assertTrue(downloads.compatible(file.customCacheKey))
+                assertEquals(0, server.downloads.get())
+                server.online = false
+                instrumentation.runOnMainSync { vm.start(listOf(song)) }
+                await("cached compatible playback") {
+                    PlaybackHub.state.value.playing && PlaybackHub.state.value.current?.id == song.id
+                }
+                repo.clearIncidents()
+                assertTrue(repo.incidents().items.isEmpty())
+            } finally {
+                prefs.edit().putString("audio_transcode_format_mobile", old).commit()
+                JiayinMediaService.stopForSwitch(context)
+                scenario.close()
+                await("fixture session closed") { !PlaybackHub.state.value.ready }
+            }
+        }
+    }
+
     @Test(timeout = 90000) fun playPauseNextDownloadAndOfflinePlaybackThroughRealService() = runBlocking {
         val repo = JiayinRepository.get(context)
         val component = ComponentName(context, JiayinMediaService::class.java)
@@ -168,6 +219,8 @@ class MediaPipelineTest {
         var lyrics: Lyrics? = null
         var jsonCharset: String? = null
         val offsets = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        @Volatile var corruptOriginal = false
+        val formats = java.util.concurrent.CopyOnWriteArrayList<String>()
         var streamDelay = 0L
         val streams = AtomicInteger(); val images = AtomicInteger(); val downloads = AtomicInteger()
         private val scope = UUID.randomUUID().toString()
@@ -213,7 +266,10 @@ class MediaPipelineTest {
                             val seconds = (parameters["timeOffset"]?.toIntOrNull() ?: 0).coerceIn(0, durationSeconds - 1)
                             offsets.add(seconds)
                             if (streamDelay > 0) Thread.sleep(streamDelay)
-                            if (seconds == 0) audio else {
+                            val format = parameters["format"].orEmpty()
+                            formats.add(format)
+                            if (corruptOriginal && format == "raw") ByteArray(65536)
+                            else if (seconds == 0) audio else {
                                 val skip = seconds * sampleRate * (bits / 8) * channels
                                 val remaining = audio.size - 44 - skip
                                 ByteBuffer.allocate(44 + remaining).order(ByteOrder.LITTLE_ENDIAN).apply {
